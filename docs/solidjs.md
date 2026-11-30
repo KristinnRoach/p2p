@@ -88,7 +88,9 @@ During rapid room replacement, teardown failures for superseded rooms may be
 reported through the log sink instead of rejecting the later `dispose()` call.
 Use `room.memberPresence()` for the metadata-aware roster. It is the Solid
 accessor form of `P2PRoom.memberPresence`, while `room.members()` remains the
-ID-only compatibility list.
+ID-only compatibility list. Use `room.memberStates()` to render per-member
+connection status (`connecting`, `connected`, `disconnected`, `reconnecting`,
+`failed`) and `room.reconnectMember(memberId)` to trigger a manual rebuild.
 
 `createMediaPlayback()` is independent from room state. Use it when the app
 owns the `<video>` elements and wants one reusable browser playback handshake:

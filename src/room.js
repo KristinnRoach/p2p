@@ -1,5 +1,10 @@
 import { startP2PSession, joinP2PSession } from './session.js';
-import { createAbortError as createPeerAbortError } from './peer.js';
+import {
+  PEER_STATES,
+  P2P_ERROR_CODES,
+  createAbortError as createPeerAbortError,
+  createP2PError,
+} from './peer.js';
 import { createRoomSignaling } from './signaling.js';
 import { log } from './logger.js';
 import { createIceServersManager } from './ice-servers.js';
@@ -10,6 +15,12 @@ import {
 } from './local-track-slots.js';
 
 const PRESENCE_HEARTBEAT_MS = 5000;
+const PAIR_RECOVERY_DEFAULTS = Object.freeze({
+  maxAttempts: 3,
+  initialBackoffMs: 1000,
+  backoffFactor: 2,
+  maxBackoffMs: 8000,
+});
 
 /**
  * Join a mesh room for N-way group calls. Each remote peer gets its own
@@ -73,6 +84,7 @@ export class P2PRoom extends EventTarget {
       localTrackSlots = [],
       rtcConfig,
       iceRecovery = false,
+      pairRecovery = true,
       iceServersProvider,
       iceServersRefreshMarginMs,
       audioOnly = false,
@@ -81,6 +93,7 @@ export class P2PRoom extends EventTarget {
       startTimeoutMs = 8000,
       connectedTimeoutMs = 0,
       dataChannelOpenTimeoutMs = dataChannel ? 10000 : 0,
+      dataChannelRequired = undefined,
       memberCapacity = options.maxPeers ?? Infinity,
       presenceData = undefined,
       autoJoin = true,
@@ -91,6 +104,7 @@ export class P2PRoom extends EventTarget {
       onMemberJoined = null,
       onMemberLeft = null,
       onMemberStreamRemoved = null,
+      onMemberStateChange = null,
       onAlone = null,
       onMembersChanged = null,
       onStateChange = null,
@@ -107,6 +121,9 @@ export class P2PRoom extends EventTarget {
       onIceReconnecting = null,
       onIceReconnected = null,
       onIceReconnectFailed = null,
+      onPairReconnecting = null,
+      onPairReconnected = null,
+      onPairReconnectFailed = null,
       onPeerConnection = null,
       onError = null,
     } = options;
@@ -162,6 +179,8 @@ export class P2PRoom extends EventTarget {
     this._syncAllSlotTracksToLocalStream();
     this.rtcConfig = rtcConfig;
     this.iceRecovery = iceRecovery;
+    this.pairRecovery = pairRecovery;
+    this._pairRecoveryOptions = normalizePairRecoveryOptions(pairRecovery);
     this._iceServersManager = createIceServersManager({
       rtcConfig: rtcConfig ?? defaultRtcConfig,
       provider: iceServersProvider,
@@ -180,6 +199,7 @@ export class P2PRoom extends EventTarget {
     this.startTimeoutMs = startTimeoutMs;
     this.connectedTimeoutMs = connectedTimeoutMs;
     this.dataChannelOpenTimeoutMs = dataChannelOpenTimeoutMs;
+    this.dataChannelRequired = dataChannelRequired;
     this.memberCapacity = memberCapacity;
     this.maxPeers = memberCapacity;
     this._presenceData = presenceData;
@@ -193,8 +213,15 @@ export class P2PRoom extends EventTarget {
     this._remoteMemberStreamEntries = new Map();
     this.dataChannels = new Map();
     this._controllers = new Map();
-    this._pairSignalings = new Map();
+    this._memberTransports = new Map();
+    this._pairCleanups = new Map();
     this._dataChannelCleanups = new Map();
+    this._memberStates = new Map();
+    this._joinedMembers = new Set();
+    this._pairRecovery = new Map();
+    this._memberTokens = new Map();
+    this._attemptSeq = 0;
+    this._syncVersion = 0;
     this._cleanups = [];
     this._listenerMap = new Map();
     this._memberIds = [];
@@ -222,6 +249,7 @@ export class P2PRoom extends EventTarget {
       ['memberJoined', onMemberJoined],
       ['memberLeft', onMemberLeft],
       ['memberStreamRemoved', onMemberStreamRemoved],
+      ['memberStateChange', onMemberStateChange],
       ['alone', onAlone],
       ['membersChanged', onMembersChanged],
       ['statechange', onStateChange],
@@ -238,6 +266,9 @@ export class P2PRoom extends EventTarget {
       ['iceReconnecting', onIceReconnecting],
       ['iceReconnected', onIceReconnected],
       ['iceReconnectFailed', onIceReconnectFailed],
+      ['pairReconnecting', onPairReconnecting],
+      ['pairReconnected', onPairReconnected],
+      ['pairReconnectFailed', onPairReconnectFailed],
       ['peerConnection', onPeerConnection],
       ['error', onError],
     ];
@@ -666,22 +697,35 @@ export class P2PRoom extends EventTarget {
 
   _syncMembers(memberIds, departureReasons = new Map()) {
     if (this._state !== 'active') return;
+    // Listeners fired while connecting or closing members can close the room
+    // or deliver a newer presence snapshot; stop as soon as this pass is stale.
+    const syncVersion = ++this._syncVersion;
+    const isStale = () =>
+      this._state !== 'active' || this._syncVersion !== syncVersion;
     const allowedMemberIds = this._allowedMemberIds(memberIds);
     const remoteMemberIds = new Set(
       allowedMemberIds.filter((id) => id !== this.peerId),
     );
-    for (const memberId of remoteMemberIds) this._connectMember(memberId);
+    for (const memberId of remoteMemberIds) {
+      if (isStale()) return;
+      this._connectMember(memberId);
+    }
+    if (isStale()) return;
     const managedMemberIds = new Set([
       ...this.pairs.keys(),
       ...this._controllers.keys(),
+      ...this._memberStates.keys(),
+      ...this._pairRecovery.keys(),
     ]);
     for (const memberId of managedMemberIds) {
+      if (isStale()) return;
       if (!remoteMemberIds.has(memberId)) {
         this._closeMember(memberId, {
           reason: departureReasons.get(memberId) ?? 'dropped',
         });
       }
     }
+    if (isStale()) return;
     this._updateAloneState(remoteMemberIds.size, departureReasons);
   }
 
@@ -705,31 +749,76 @@ export class P2PRoom extends EventTarget {
     }
   }
 
-  _connectMember(remoteMemberId) {
+  _connectMember(
+    remoteMemberId,
+    {
+      force = false,
+      initialOffer = null,
+      requestRebuild = false,
+      propagateRejection = false,
+    } = {},
+  ) {
+    if (this._state !== 'active') {
+      return propagateRejection
+        ? Promise.reject(new Error('P2PRoom.reconnectMember: room is not joined'))
+        : null;
+    }
     if (
-      this.pairs.has(remoteMemberId) ||
-      this._controllers.has(remoteMemberId) ||
-      this._state !== 'active'
+      !force &&
+      (this.pairs.has(remoteMemberId) ||
+        this._controllers.has(remoteMemberId) ||
+        this._memberStates.has(remoteMemberId))
     ) {
-      return;
+      return null;
     }
 
+    // Every newer attempt or teardown replaces the member token (and aborts
+    // this attempt's controller), so one token check covers both.
+    const token = this._nextMemberToken(remoteMemberId);
+    const isCurrent = () => this._isCurrentAttempt(remoteMemberId, token);
+    const fail = (error) =>
+      this._handleConnectFailure(
+        remoteMemberId,
+        token,
+        error,
+        propagateRejection,
+      );
+    const superseded = () =>
+      propagateRejection ? Promise.reject(createAbortError()) : null;
+
     const controller = new AbortController();
-    const pairSignaling = this.signaling.createPeerSignaling({
-      localPeerId: this.peerId,
-      remotePeerId: remoteMemberId,
-    });
     const role = this.peerId < remoteMemberId ? 'initiator' : 'joiner';
+    let transport;
+    try {
+      transport = this._ensureMemberTransport(remoteMemberId, role);
+    } catch (error) {
+      return fail(error);
+    }
+    const pairSignaling = transport.pairSignaling;
+    const hasInitialOffer = Boolean(
+      initialOffer ?? transport.pendingInitialOffer,
+    );
+    const sessionSignaling = this._createSessionSignaling(
+      transport,
+      initialOffer,
+    );
     const createSession =
       role === 'initiator' ? startP2PSession : joinP2PSession;
     const initialLocalTrackSlotVersion = this._localTrackSlotVersion;
 
     this._controllers.set(remoteMemberId, controller);
-    this._pairSignalings.set(remoteMemberId, pairSignaling);
-    this._emitMemberJoined(remoteMemberId);
+    if (!this._joinedMembers.has(remoteMemberId)) {
+      this._joinedMembers.add(remoteMemberId);
+      this._emitMemberJoined(remoteMemberId);
+      if (!isCurrent()) return superseded();
+    }
+    if (!this._pairRecovery.get(remoteMemberId)?.active) {
+      this._setMemberState(remoteMemberId, 'connecting');
+      if (!isCurrent()) return superseded();
+    }
 
-    createSession({
-      signaling: pairSignaling,
+    const sessionOptions = {
+      signaling: sessionSignaling,
       localStream: this.localStream,
       localTrackSlots: this._snapshotLocalTrackSlots(),
       rtcConfig: this.rtcConfig,
@@ -743,6 +832,7 @@ export class P2PRoom extends EventTarget {
       dataChannelOpenTimeoutMs: this.dataChannelOpenTimeoutMs,
       signal: controller.signal,
       onRemoteStream: ({ stream, track, event }) => {
+        if (!isCurrent()) return;
         this.remoteStreams.set(remoteMemberId, stream);
         this._emitMemberStream({
           memberId: remoteMemberId,
@@ -752,6 +842,7 @@ export class P2PRoom extends EventTarget {
         });
       },
       onRemoteTrack: ({ stream, track, event }) => {
+        if (!isCurrent()) return;
         this._emitMemberTrack({
           memberId: remoteMemberId,
           stream,
@@ -760,34 +851,75 @@ export class P2PRoom extends EventTarget {
         });
       },
       onDataChannel: ({ channel }) => {
+        if (!isCurrent()) return;
         this._bindDataChannel(remoteMemberId, channel);
       },
-    })
+    };
+    if (this.dataChannelRequired !== undefined) {
+      sessionOptions.dataChannelRequired = this.dataChannelRequired;
+    }
+
+    let sessionPromise;
+    try {
+      sessionPromise = createSession(sessionOptions);
+    } catch (error) {
+      return fail(error);
+    }
+
+    // Ask a stale remote initiator to rebuild once the fresh joiner session
+    // has subscribed to offers and candidates, unless this attempt is already
+    // answering a fresh offer. If the request cannot be sent, no offer will
+    // come, so fail the attempt instead of waiting on the startup timeout.
+    if (
+      role === 'joiner' &&
+      requestRebuild &&
+      !hasInitialOffer &&
+      typeof pairSignaling.sendIceRestartRequest === 'function'
+    ) {
+      const rebuildRequest = Promise.resolve().then(() => {
+        if (!isCurrent()) return;
+        return pairSignaling.sendIceRestartRequest({
+          requestId: createRequestId(),
+          rebuild: true,
+        });
+      });
+      const startingSession = sessionPromise;
+      // Whichever settles first decides the attempt. A session that finishes
+      // starting after the request failed belongs to a torn-down attempt and
+      // nothing else holds it, so dispose it here.
+      sessionPromise = new Promise((resolve, reject) => {
+        let settled = false;
+        startingSession.then(
+          (pair) => {
+            if (settled) {
+              pair.dispose();
+              return;
+            }
+            settled = true;
+            resolve(pair);
+          },
+          (error) => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+          },
+        );
+        rebuildRequest.catch((error) => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        });
+      });
+    }
+
+    return sessionPromise
       .then(async (pair) => {
-        if (this._state !== 'active' || controller.signal.aborted) {
+        if (!isCurrent()) {
           pair.dispose();
-          pairSignaling.close?.();
+          if (propagateRejection) throw createAbortError();
           return;
         }
         try {
-          for (const type of [
-            'iceReconnecting',
-            'iceReconnected',
-            'iceReconnectFailed',
-          ]) {
-            pair.on(type, (detail) => {
-              if (
-                this._state === 'active' &&
-                !controller.signal.aborted
-              ) {
-                this._emit(type, {
-                  ...detail,
-                  memberId: remoteMemberId,
-                  peerId: remoteMemberId,
-                });
-              }
-            });
-          }
           let appliedVersion = initialLocalTrackSlotVersion;
           while (appliedVersion !== this._localTrackSlotVersion) {
             const targetVersion = this._localTrackSlotVersion;
@@ -798,36 +930,681 @@ export class P2PRoom extends EventTarget {
           }
         } catch (error) {
           pair.dispose();
-          pairSignaling.close?.();
           throw error;
         }
         // The member may have left during slot catch-up; _closeMember found
         // no pair to dispose then, so dispose it here instead of registering.
-        if (this._state !== 'active' || controller.signal.aborted) {
+        if (!isCurrent()) {
           pair.dispose();
-          pairSignaling.close?.();
+          if (propagateRejection) throw createAbortError();
           return;
         }
+
         this.pairs.set(remoteMemberId, pair);
         this._controllers.delete(remoteMemberId);
+        this._bindPairLifecycle(remoteMemberId, pair, role, token);
         this._emit('peerConnection', {
           memberId: remoteMemberId,
           peerConnection: pair.peerConnection,
         });
+        if (!isCurrent()) {
+          if (propagateRejection) throw createAbortError();
+          return;
+        }
         if (pair.dataChannel) {
           this._bindDataChannel(remoteMemberId, pair.dataChannel);
         }
+        const registrationError = this._syncRegisteredPairState(
+          remoteMemberId,
+          pair,
+        );
+        if (registrationError && propagateRejection) {
+          throw registrationError;
+        }
       })
-      .catch((error) => {
-        if (!controller.signal.aborted && this._state !== 'closed') {
+      .catch(fail);
+  }
+
+  _handleConnectFailure(remoteMemberId, token, error, propagateRejection) {
+    if (this._memberTokens.get(remoteMemberId) === token) {
+      if (this._state !== 'closed') {
+        this._emit('error', {
+          peerId: remoteMemberId,
+          memberId: remoteMemberId,
+          error,
+        });
+      }
+      // An error listener may have started a new attempt or closed the room.
+      if (this._isCurrentAttempt(remoteMemberId, token)) {
+        this._handlePairFailure(remoteMemberId, {
+          reason: 'start-failed',
+          error,
+        });
+      } else if (this._memberTokens.get(remoteMemberId) === token) {
+        this._teardownMemberSession(remoteMemberId);
+      }
+    }
+    return propagateRejection ? Promise.reject(error) : null;
+  }
+
+  _isCurrentAttempt(memberId, token) {
+    return (
+      this._state === 'active' && this._memberTokens.get(memberId) === token
+    );
+  }
+
+  _ensureMemberTransport(remoteMemberId, role) {
+    const existing = this._memberTransports.get(remoteMemberId);
+    if (existing) return existing;
+
+    const pairSignaling = this.signaling.createPeerSignaling({
+      localPeerId: this.peerId,
+      remotePeerId: remoteMemberId,
+    });
+    const transport = {
+      pairSignaling,
+      role,
+      ready: false,
+      activeOfferCallback: null,
+      activeRestartCallback: null,
+      appliedOfferSdp: null,
+      pendingInitialOffer: null,
+      retiredOfferIds: new Set(),
+      failedOfferSdps: new Set(),
+      handledRebuildRequestIds: new Set(),
+    };
+    this._memberTransports.set(remoteMemberId, transport);
+
+    try {
+      if (role === 'joiner') {
+        let subscribing = true;
+        const replayedOffers = [];
+        pairSignaling.onOffer((offer) => {
+          if (this._state !== 'active') return;
+          if (subscribing) {
+            if (offer) replayedOffers.push(offer);
+            return;
+          }
+          this._handleJoinerOffer(remoteMemberId, transport, offer);
+        });
+        subscribing = false;
+        if (replayedOffers.length > 0) {
+          const latestOffer = replayedOffers[replayedOffers.length - 1];
+          const latestId = getSdpIdentity(latestOffer?.sdp);
+          for (const stale of replayedOffers.slice(0, -1)) {
+            const staleId = getSdpIdentity(stale?.sdp);
+            if (staleId && staleId !== latestId) {
+              rememberBounded(transport.retiredOfferIds, staleId);
+            }
+          }
+          transport.pendingInitialOffer = latestOffer;
+        }
+      }
+
+      if (
+        role === 'initiator' &&
+        typeof pairSignaling.onIceRestartRequest === 'function'
+      ) {
+        pairSignaling.onIceRestartRequest((request) => {
+          if (
+            this._state !== 'active' ||
+            !transport.ready ||
+            this._memberTransports.get(remoteMemberId) !== transport
+          ) {
+            return;
+          }
+          if (request?.rebuild === true) {
+            this._handleRemoteRebuildRequest(
+              remoteMemberId,
+              transport,
+              request,
+            );
+            return;
+          }
+          transport.activeRestartCallback?.(request);
+        });
+      }
+    } catch (error) {
+      if (this._memberTransports.get(remoteMemberId) === transport) {
+        this._memberTransports.delete(remoteMemberId);
+      }
+      transport.activeOfferCallback = null;
+      transport.activeRestartCallback = null;
+      this._closePairSignaling(remoteMemberId, pairSignaling);
+      throw error;
+    }
+
+    transport.ready = true;
+    return transport;
+  }
+
+  _createSessionSignaling(transport, initialOffer = null) {
+    const { pairSignaling, role } = transport;
+    const sessionSignaling = {
+      ...pairSignaling,
+      close() {},
+    };
+
+    if (role === 'joiner') {
+      sessionSignaling.onOffer = (callback) => {
+        transport.activeOfferCallback = callback;
+        const offerToReplay = initialOffer ?? transport.pendingInitialOffer;
+        transport.pendingInitialOffer = null;
+        if (offerToReplay) {
+          if (offerToReplay.sdp) transport.appliedOfferSdp = offerToReplay.sdp;
+          callback(offerToReplay);
+        }
+        return () => {
+          if (transport.activeOfferCallback === callback) {
+            transport.activeOfferCallback = null;
+          }
+        };
+      };
+    }
+
+    if (
+      role === 'initiator' &&
+      typeof pairSignaling.onIceRestartRequest === 'function'
+    ) {
+      sessionSignaling.onIceRestartRequest = (callback) => {
+        transport.activeRestartCallback = callback;
+        return () => {
+          if (transport.activeRestartCallback === callback) {
+            transport.activeRestartCallback = null;
+          }
+        };
+      };
+    }
+
+    return sessionSignaling;
+  }
+
+  _handleJoinerOffer(remoteMemberId, transport, offer) {
+    if (!offer || this._memberTransports.get(remoteMemberId) !== transport) {
+      return;
+    }
+    const offerId = getSdpIdentity(offer.sdp);
+    if (offerId && transport.retiredOfferIds.has(offerId)) {
+      return;
+    }
+    // Ignore exact replays of an offer that already failed on this joiner;
+    // ICE restarts (new SDP version/ufrag) and new remote PCs still apply.
+    if (offer.sdp && transport.failedOfferSdps.has(offer.sdp)) {
+      return;
+    }
+
+    if (!transport.activeOfferCallback) {
+      this._handleRemoteReplaced(remoteMemberId, offer);
+      return;
+    }
+
+    if (
+      transport.appliedOfferSdp &&
+      offer.sdp &&
+      isDifferentRemotePeerConnection(transport.appliedOfferSdp, offer.sdp)
+    ) {
+      const previousId = getSdpIdentity(transport.appliedOfferSdp);
+      if (previousId) rememberBounded(transport.retiredOfferIds, previousId);
+      this._handleRemoteReplaced(remoteMemberId, offer);
+      return;
+    }
+
+    if (offer.sdp) transport.appliedOfferSdp = offer.sdp;
+    transport.activeOfferCallback(offer);
+  }
+
+  _bindPairLifecycle(remoteMemberId, pair, role, token) {
+    const cleanups = [];
+    const isCurrent = () => this._isCurrentAttempt(remoteMemberId, token);
+
+    let offerWatchdogTimer = null;
+    const clearOfferWatchdog = () => {
+      if (offerWatchdogTimer != null) {
+        clearTimeout(offerWatchdogTimer);
+        offerWatchdogTimer = null;
+      }
+    };
+    cleanups.push(clearOfferWatchdog);
+
+    if (typeof pair.on === 'function') {
+      cleanups.push(
+        pair.on('iceReconnecting', (detail) => {
+          if (!isCurrent()) return;
+          this._setMemberState(remoteMemberId, 'reconnecting');
+          this._emit('iceReconnecting', {
+            ...detail,
+            memberId: remoteMemberId,
+            peerId: remoteMemberId,
+          });
+        }),
+      );
+      cleanups.push(
+        pair.on('iceReconnected', (detail) => {
+          if (!isCurrent()) return;
+          clearOfferWatchdog();
+          this._markMemberConnected(remoteMemberId);
+          this._emit('iceReconnected', {
+            ...detail,
+            memberId: remoteMemberId,
+            peerId: remoteMemberId,
+          });
+        }),
+      );
+      cleanups.push(
+        pair.on('iceReconnectFailed', (detail) => {
+          if (!isCurrent()) return;
+          this._emit('iceReconnectFailed', {
+            ...detail,
+            memberId: remoteMemberId,
+            peerId: remoteMemberId,
+          });
+          if (!isCurrent()) return;
+          this._handlePairFailure(remoteMemberId, {
+            reason: 'ice-reconnect-failed',
+            error:
+              detail?.error ??
+              createP2PError(
+                `P2PRoom: ICE recovery failed for "${remoteMemberId}"`,
+                P2P_ERROR_CODES.CONNECTION_FAILED,
+              ),
+          });
+        }),
+      );
+      cleanups.push(
+        pair.on('error', (detail) => {
+          if (!isCurrent()) return;
+          const error = detail?.error ?? detail;
+          const phase = detail?.phase;
           this._emit('error', {
             peerId: remoteMemberId,
             memberId: remoteMemberId,
             error,
+            ...(phase !== undefined ? { phase } : {}),
           });
+        }),
+      );
+      cleanups.push(
+        pair.on('connected', () => {
+          if (!isCurrent()) return;
+          clearOfferWatchdog();
+          this._markMemberConnected(remoteMemberId);
+        }),
+      );
+      cleanups.push(
+        pair.on('disconnected', (detail) => {
+          if (!isCurrent()) return;
+          if (detail?.reason === 'failed' && !detail?.iceRecoveryScheduled) {
+            this._handlePairFailure(remoteMemberId, {
+              reason: 'connection-failed',
+              error: createP2PError(
+                `P2PRoom: connection failed for "${remoteMemberId}"`,
+                P2P_ERROR_CODES.CONNECTION_FAILED,
+              ),
+            });
+          } else if (
+            detail?.reason === 'disconnected' &&
+            !detail?.iceRecoveryScheduled
+          ) {
+            this._setMemberState(remoteMemberId, 'disconnected');
+          }
+        }),
+      );
+      cleanups.push(
+        pair.on('statechange', ({ state }) => {
+          if (!isCurrent()) return;
+          if (state === PEER_STATES.CONNECTED) {
+            clearOfferWatchdog();
+            this._markMemberConnected(remoteMemberId);
+          } else if (
+            state === PEER_STATES.DISCONNECTED &&
+            this._memberStates.get(remoteMemberId) !== 'reconnecting'
+          ) {
+            this._setMemberState(remoteMemberId, 'disconnected');
+          }
+        }),
+      );
+    }
+
+    const pc = pair.peerConnection;
+    if (
+      role === 'initiator' &&
+      this.startTimeoutMs > 0 &&
+      pc?.signalingState === 'have-local-offer'
+    ) {
+      const onSignalingStateChange = () => {
+        if (pc.signalingState !== 'have-local-offer') {
+          clearOfferWatchdog();
         }
-        this._closeMember(remoteMemberId, { emitLeft: false });
+      };
+      if (typeof pc.addEventListener === 'function') {
+        pc.addEventListener('signalingstatechange', onSignalingStateChange);
+        cleanups.push(() => {
+          pc.removeEventListener(
+            'signalingstatechange',
+            onSignalingStateChange,
+          );
+        });
+      }
+      offerWatchdogTimer = setTimeout(() => {
+        offerWatchdogTimer = null;
+        if (!isCurrent() || pc.signalingState !== 'have-local-offer') return;
+        const error = createP2PError(
+          `P2PRoom: offer to "${remoteMemberId}" timed out without answer after ${this.startTimeoutMs}ms`,
+          P2P_ERROR_CODES.START_TIMEOUT,
+        );
+        this._emit('error', {
+          peerId: remoteMemberId,
+          memberId: remoteMemberId,
+          error,
+        });
+        if (!isCurrent()) return;
+        this._handlePairFailure(remoteMemberId, {
+          reason: 'start-failed',
+          error,
+        });
+      }, this.startTimeoutMs);
+    }
+
+    this._pairCleanups.set(remoteMemberId, () => {
+      for (const cleanup of cleanups.splice(0)) cleanup?.();
+    });
+  }
+
+  _syncRegisteredPairState(remoteMemberId, pair) {
+    if (pair.state === PEER_STATES.CONNECTED) {
+      this._markMemberConnected(remoteMemberId);
+    } else if (pair.state === PEER_STATES.FAILED) {
+      if (pair._willScheduleIceRecovery?.()) {
+        this._setMemberState(remoteMemberId, 'reconnecting');
+        return null;
+      }
+      const error = createP2PError(
+        `P2PRoom: connection failed for "${remoteMemberId}"`,
+        P2P_ERROR_CODES.CONNECTION_FAILED,
+      );
+      this._handlePairFailure(remoteMemberId, {
+        reason: 'connection-failed',
+        error,
       });
+      return error;
+    } else if (pair.state === PEER_STATES.DISCONNECTED) {
+      this._setMemberState(remoteMemberId, 'disconnected');
+    } else if (!this._pairRecovery.get(remoteMemberId)?.active) {
+      this._setMemberState(remoteMemberId, 'connecting');
+    }
+    return null;
+  }
+
+  _handlePairFailure(memberId, { reason, error }) {
+    const { token } = this._teardownMemberSession(memberId, {
+      recordFailedOffer: true,
+    });
+    // A teardown listener (dataChannelClose / memberStreamRemoved) may have
+    // started a new attempt or closed the room; do not overwrite it.
+    if (this._memberTokens.get(memberId) !== token) return;
+    if (this._state !== 'active' || !this._isMemberPresent(memberId)) {
+      this._clearRecoveryTimer(memberId);
+      this._pairRecovery.delete(memberId);
+      this._memberStates.delete(memberId);
+      return;
+    }
+
+    const recovery = this._getRecoveryState(memberId);
+    const options = this._pairRecoveryOptions;
+    if (!options) {
+      const wasActive = recovery.active;
+      const attempts = recovery.attempt;
+      const activeReason = recovery.reason ?? reason;
+      recovery.active = false;
+      this._clearRecoveryTimer(memberId);
+      this._setMemberState(memberId, 'failed');
+      if (
+        wasActive &&
+        this._isCurrentAttempt(memberId, token)
+      ) {
+        this._emit('pairReconnectFailed', {
+          memberId,
+          peerId: memberId,
+          attempts,
+          reason: activeReason,
+          error,
+        });
+      }
+      return;
+    }
+
+    if (!recovery.active) {
+      recovery.active = true;
+      recovery.attempt = 0;
+      recovery.reason = reason;
+      recovery.episodeStartedAt = Date.now();
+    } else if (!recovery.reason) {
+      recovery.reason = reason;
+    }
+
+    if (recovery.attempt >= options.maxAttempts) {
+      const detail = {
+        memberId,
+        peerId: memberId,
+        attempts: recovery.attempt,
+        reason: recovery.reason ?? reason,
+        error,
+      };
+      recovery.active = false;
+      this._clearRecoveryTimer(memberId);
+      this._setMemberState(memberId, 'failed');
+      if (this._isCurrentAttempt(memberId, token)) {
+        this._emit('pairReconnectFailed', detail);
+      }
+      return;
+    }
+
+    const attempt = recovery.attempt + 1;
+    const nextDelayMs = Math.min(
+      options.initialBackoffMs * options.backoffFactor ** (attempt - 1),
+      options.maxBackoffMs,
+    );
+    recovery.attempt = attempt;
+    const episodeReason = recovery.reason ?? reason;
+    this._setMemberState(memberId, 'reconnecting');
+    if (!this._isCurrentAttempt(memberId, token)) {
+      return;
+    }
+    this._emit('pairReconnecting', {
+      memberId,
+      peerId: memberId,
+      attempt,
+      maxAttempts: options.maxAttempts,
+      reason: episodeReason,
+      nextDelayMs,
+    });
+    if (!this._isCurrentAttempt(memberId, token)) {
+      return;
+    }
+
+    const role = this.peerId < memberId ? 'initiator' : 'joiner';
+    this._clearRecoveryTimer(memberId);
+    recovery.timer = setTimeout(() => {
+      recovery.timer = null;
+      if (
+        !this._isCurrentAttempt(memberId, token) ||
+        !this._isMemberPresent(memberId)
+      ) {
+        return;
+      }
+      void this._connectMember(memberId, {
+        force: true,
+        requestRebuild: role === 'joiner',
+      });
+    }, nextDelayMs);
+  }
+
+  _handleRemoteReplaced(remoteMemberId, offer) {
+    if (this._state !== 'active' || !this._isMemberPresent(remoteMemberId)) {
+      return;
+    }
+    void this._startRebuildNow(remoteMemberId, {
+      reason: 'remote-replaced',
+      initialOffer: offer,
+      requestRebuild: false,
+    });
+  }
+
+  _handleRemoteRebuildRequest(remoteMemberId, transport, request) {
+    const requestId = request?.requestId;
+    if (
+      this._state !== 'active' ||
+      typeof requestId !== 'string' ||
+      !requestId
+    ) {
+      return;
+    }
+    if (transport.handledRebuildRequestIds.has(requestId)) return;
+    rememberBounded(transport.handledRebuildRequestIds, requestId);
+    if (!this._isMemberPresent(remoteMemberId)) return;
+
+    void this._startRebuildNow(remoteMemberId, {
+      reason: 'remote-replaced',
+      requestRebuild: false,
+    });
+  }
+
+  _startRebuildNow(
+    memberId,
+    { reason, initialOffer = null, requestRebuild = false },
+  ) {
+    // Manual reconnects and remote rebuilds of a healthy pair start a fresh
+    // budget. Remote rebuilds during recovery replace the pending retry or use
+    // the next attempt, and after recovery gave up they get one final attempt,
+    // so two peers cannot keep resetting each other's budget.
+    const maxAttempts = this._pairRecoveryOptions?.maxAttempts ?? 1;
+    const previous = this._pairRecovery.get(memberId);
+    const gaveUp = this._memberStates.get(memberId) === 'failed';
+    const freshBudget = reason === 'manual' || (!previous?.active && !gaveUp);
+    let attempt;
+    if (freshBudget) {
+      attempt = 1;
+    } else if (previous?.active) {
+      if (previous.timer != null) attempt = previous.attempt;
+      else if (previous.attempt < maxAttempts) attempt = previous.attempt + 1;
+      else return null; // the last attempt is still in flight
+    } else {
+      if (previous?.finalRemoteAttemptUsed) return null;
+      attempt = maxAttempts;
+    }
+
+    this._clearRecoveryTimer(memberId);
+    const { token } = this._teardownMemberSession(memberId, {
+      pendingInitialOffer: initialOffer ?? undefined,
+    });
+    const superseded = () =>
+      reason === 'manual' ? Promise.reject(createAbortError()) : null;
+    if (!this._isCurrentAttempt(memberId, token)) return superseded();
+
+    const recovery = this._getRecoveryState(memberId);
+    if (freshBudget || !recovery.active) {
+      recovery.reason = reason;
+      recovery.episodeStartedAt = Date.now();
+      recovery.finalRemoteAttemptUsed = !freshBudget;
+    }
+    recovery.active = true;
+    recovery.attempt = attempt;
+
+    this._setMemberState(memberId, 'reconnecting');
+    if (!this._isCurrentAttempt(memberId, token)) return superseded();
+    this._emit('pairReconnecting', {
+      memberId,
+      peerId: memberId,
+      attempt,
+      maxAttempts,
+      reason: recovery.reason,
+      nextDelayMs: 0,
+    });
+    if (!this._isCurrentAttempt(memberId, token)) return superseded();
+
+    return this._connectMember(memberId, {
+      force: true,
+      initialOffer,
+      requestRebuild,
+      propagateRejection: reason === 'manual',
+    });
+  }
+
+
+
+  _markMemberConnected(memberId) {
+    const token = this._memberTokens.get(memberId);
+    const recovery = this._pairRecovery.get(memberId);
+    let reconnectedDetail = null;
+    if (recovery) {
+      if (recovery.active) {
+        reconnectedDetail = {
+          memberId,
+          peerId: memberId,
+          attempt: recovery.attempt,
+          durationMs: Math.max(0, Date.now() - recovery.episodeStartedAt),
+          reason: recovery.reason ?? 'start-failed',
+        };
+      }
+      recovery.active = false;
+      recovery.attempt = 0;
+      recovery.reason = null;
+      recovery.finalRemoteAttemptUsed = false;
+      this._clearRecoveryTimer(memberId);
+    }
+    this._setMemberState(memberId, 'connected');
+    if (
+      reconnectedDetail &&
+      this._isCurrentAttempt(memberId, token)
+    ) {
+      this._emit('pairReconnected', reconnectedDetail);
+    }
+  }
+
+  _setMemberState(memberId, nextState) {
+    const previous = this._memberStates.get(memberId) ?? null;
+    if (previous === nextState) return;
+    this._memberStates.set(memberId, nextState);
+    this._emit('memberStateChange', {
+      memberId,
+      state: nextState,
+      previous,
+    });
+  }
+
+  _getRecoveryState(memberId) {
+    let state = this._pairRecovery.get(memberId);
+    if (!state) {
+      state = {
+        attempt: 0,
+        active: false,
+        reason: null,
+        episodeStartedAt: 0,
+        timer: null,
+        finalRemoteAttemptUsed: false,
+      };
+      this._pairRecovery.set(memberId, state);
+    }
+    return state;
+  }
+
+  _clearRecoveryTimer(memberId) {
+    const state = this._pairRecovery.get(memberId);
+    if (state?.timer != null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+  }
+
+  _nextMemberToken(memberId) {
+    const next = ++this._attemptSeq;
+    this._memberTokens.set(memberId, next);
+    return next;
+  }
+
+  _isMemberPresent(memberId) {
+    if (memberId === this.peerId) return false;
+    return this._allowedMemberIds(this._memberIds).includes(memberId);
   }
 
   async _ensureSignaling() {
@@ -942,28 +1719,87 @@ export class P2PRoom extends EventTarget {
     const memberIds = new Set([
       ...this.pairs.keys(),
       ...this._controllers.keys(),
+      ...this._memberStates.keys(),
+      ...this._pairRecovery.keys(),
+      ...this._joinedMembers.keys(),
       ...this.remoteStreams.keys(),
       ...this.dataChannels.keys(),
-      ...this._pairSignalings.keys(),
+      ...this._memberTransports.keys(),
     ]);
     for (const memberId of memberIds) {
       this._closeMember(memberId, { emitLeft, reason });
     }
   }
 
-  _closeMember(memberId, { emitLeft = true, reason = 'dropped' } = {}) {
+  _teardownMemberSession(
+    memberId,
+    { pendingInitialOffer = undefined, recordFailedOffer = false } = {},
+  ) {
+    const token = this._nextMemberToken(memberId);
+    const hadActiveSession =
+      this.pairs.has(memberId) || this._controllers.has(memberId);
+    this._pairCleanups.get(memberId)?.();
+    this._pairCleanups.delete(memberId);
+    const transport = this._memberTransports.get(memberId);
+    if (transport) {
+      if (recordFailedOffer && transport.appliedOfferSdp) {
+        rememberBounded(transport.failedOfferSdps, transport.appliedOfferSdp);
+      }
+      transport.activeOfferCallback = null;
+      transport.activeRestartCallback = null;
+      transport.appliedOfferSdp = null;
+      if (pendingInitialOffer !== undefined) {
+        transport.pendingInitialOffer = pendingInitialOffer;
+      } else if (hadActiveSession) {
+        transport.pendingInitialOffer = null;
+      }
+    }
     this._controllers.get(memberId)?.abort();
     this._controllers.delete(memberId);
     this.pairs.get(memberId)?.dispose();
     this.pairs.delete(memberId);
-    this._pairSignalings.get(memberId)?.close?.();
-    this._pairSignalings.delete(memberId);
-    this._closeDataChannel(memberId);
+    const closedChannel = this._closeDataChannel(memberId);
     const stream = this.remoteStreams.get(memberId) ?? null;
     this.remoteStreams.delete(memberId);
     this._remoteMemberStreamEntries.delete(memberId);
+    if (closedChannel && this._state !== 'closed') {
+      this._emit('dataChannelClose', {
+        peerId: memberId,
+        memberId,
+        channel: closedChannel,
+      });
+    }
     if (stream) this._emitMemberStreamRemoved(memberId, stream);
+    return { stream, token };
+  }
+
+  _closeMember(memberId, { emitLeft = true, reason = 'dropped' } = {}) {
+    this._clearRecoveryTimer(memberId);
+    this._pairRecovery.delete(memberId);
+    this._memberStates.delete(memberId);
+    this._joinedMembers.delete(memberId);
+    const transport = this._memberTransports.get(memberId);
+    this._memberTransports.delete(memberId);
+    const { stream, token } = this._teardownMemberSession(memberId);
+    if (this._memberTokens.get(memberId) === token) {
+      this._memberTokens.delete(memberId);
+    }
+    this._closePairSignaling(memberId, transport?.pairSignaling);
     if (emitLeft) this._emitMemberLeft(memberId, stream, reason);
+  }
+
+  _closePairSignaling(memberId, pairSignaling) {
+    if (typeof pairSignaling?.close !== 'function') return;
+    try {
+      const result = pairSignaling.close();
+      if (result && typeof result.then === 'function') {
+        Promise.resolve(result).catch((error) => {
+          log(`[Room] Pair signaling close failed for "${memberId}":`, error);
+        });
+      }
+    } catch (error) {
+      log(`[Room] Pair signaling close threw for "${memberId}":`, error);
+    }
   }
 
   /**
@@ -983,6 +1819,56 @@ export class P2PRoom extends EventTarget {
       if (pair.peerConnection) connections.set(memberId, pair.peerConnection);
     }
     return connections;
+  }
+
+  /** Current connection state for a remote member in presence, or null. */
+  getMemberState(memberId) {
+    return this._memberStates.get(memberId) ?? null;
+  }
+
+  /** Snapshot of tracked remote members' connection states, keyed by memberId. */
+  memberStates() {
+    return new Map(this._memberStates);
+  }
+
+  /**
+   * Tear down any existing session for a present remote member and immediately
+   * rebuild a fresh session. Resets the automatic pair recovery budget for that
+   * member.
+   */
+  reconnectMember(memberId) {
+    if (this._state === 'closed') {
+      return Promise.reject(
+        new Error('P2PRoom.reconnectMember: room is closed'),
+      );
+    }
+    if (this._state !== 'active') {
+      return Promise.reject(
+        new Error('P2PRoom.reconnectMember: room is not joined'),
+      );
+    }
+    if (
+      typeof memberId !== 'string' ||
+      !memberId ||
+      memberId === this.peerId
+    ) {
+      return Promise.reject(
+        new Error(`P2PRoom.reconnectMember: invalid member "${memberId}"`),
+      );
+    }
+    if (!this._isMemberPresent(memberId)) {
+      return Promise.reject(
+        new Error(
+          `P2PRoom.reconnectMember: member "${memberId}" is not in the room`,
+        ),
+      );
+    }
+
+    const role = this.peerId < memberId ? 'initiator' : 'joiner';
+    return this._startRebuildNow(memberId, {
+      reason: 'manual',
+      requestRebuild: role === 'joiner',
+    });
   }
 
   send(memberId, data) {
@@ -1007,7 +1893,9 @@ export class P2PRoom extends EventTarget {
 
     this._closeDataChannel(memberId);
     this.dataChannels.set(memberId, channel);
-    this._emit('dataChannel', { peerId: memberId, memberId, channel });
+    // A listener may replace this channel (e.g. via reconnectMember); handlers
+    // of a replaced channel must not touch the new entry.
+    const isCurrent = () => this.dataChannels.get(memberId) === channel;
 
     const onOpen = () =>
       this._emit('dataChannelOpen', { peerId: memberId, memberId, channel });
@@ -1020,6 +1908,7 @@ export class P2PRoom extends EventTarget {
       });
     };
     const onClose = () => {
+      if (!isCurrent()) return;
       this._closeDataChannel(memberId);
       this._emit('dataChannelClose', { peerId: memberId, memberId, channel });
     };
@@ -1034,13 +1923,17 @@ export class P2PRoom extends EventTarget {
       channel.removeEventListener('close', onClose);
     });
 
-    if (channel.readyState === 'open') onOpen();
+    this._emit('dataChannel', { peerId: memberId, memberId, channel });
+    if (isCurrent() && channel.readyState === 'open') onOpen();
   }
 
+
   _closeDataChannel(memberId) {
+    const channel = this.dataChannels.get(memberId) ?? null;
     this._dataChannelCleanups.get(memberId)?.();
     this._dataChannelCleanups.delete(memberId);
     this.dataChannels.delete(memberId);
+    return channel;
   }
 
   _emit(type, detail) {
@@ -1148,7 +2041,10 @@ export class P2PRoom extends EventTarget {
   _allowedMemberIds(memberIds) {
     if (!Number.isFinite(this.memberCapacity)) return memberIds;
     const remoteMemberIds = memberIds.filter((id) => id !== this.peerId);
-    const isAdmitted = (id) => this.pairs.has(id) || this._controllers.has(id);
+    const isAdmitted = (id) =>
+      this.pairs.has(id) ||
+      this._controllers.has(id) ||
+      this._memberStates.has(id);
     // Admitted members keep their slots; overflow is refused without eviction.
     return [
       ...remoteMemberIds.filter(isAdmitted),
@@ -1310,4 +2206,86 @@ function presenceDataKey(data) {
   } catch (_) {
     return data;
   }
+}
+
+function normalizePairRecoveryOptions(value) {
+  if (value === false) return null;
+  if (value === undefined || value === true) return PAIR_RECOVERY_DEFAULTS;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError(
+      'P2PRoom: pairRecovery must be a boolean or an options object',
+    );
+  }
+  const options = { ...PAIR_RECOVERY_DEFAULTS, ...value };
+  for (const name of [
+    'maxAttempts',
+    'initialBackoffMs',
+    'backoffFactor',
+    'maxBackoffMs',
+  ]) {
+    if (typeof options[name] !== 'number' || !Number.isFinite(options[name])) {
+      throw new TypeError(`P2PRoom: pairRecovery.${name} must be a finite number`);
+    }
+  }
+  if (!Number.isInteger(options.maxAttempts) || options.maxAttempts <= 0) {
+    throw new TypeError(
+      'P2PRoom: pairRecovery.maxAttempts must be a positive integer',
+    );
+  }
+  for (const name of ['initialBackoffMs', 'maxBackoffMs']) {
+    if (options[name] < 0) {
+      throw new TypeError(`P2PRoom: pairRecovery.${name} must be non-negative`);
+    }
+  }
+  if (options.backoffFactor < 1) {
+    throw new TypeError('P2PRoom: pairRecovery.backoffFactor must be at least 1');
+  }
+  return Object.freeze(options);
+}
+
+function extractSdpOriginSessionId(sdp) {
+  if (typeof sdp !== 'string') return null;
+  const match = sdp.match(/^o=\S+\s+(\S+)/m);
+  return match ? match[1] : null;
+}
+
+function extractSdpFingerprints(sdp) {
+  if (typeof sdp !== 'string') return null;
+  const matches = [...sdp.matchAll(/^a=fingerprint:([^\r\n]+)/gm)].map(
+    (match) => match[1].trim(),
+  );
+  return matches.length > 0 ? [...new Set(matches)].sort().join('|') : null;
+}
+
+function getSdpIdentity(sdp) {
+  const fp = extractSdpFingerprints(sdp);
+  const origin = extractSdpOriginSessionId(sdp);
+  if (!fp && !origin) return null;
+  return `${fp ?? ''}|${origin ?? ''}`;
+}
+
+function isDifferentRemotePeerConnection(currentSdp, nextSdp) {
+  const currentFp = extractSdpFingerprints(currentSdp);
+  const nextFp = extractSdpFingerprints(nextSdp);
+  if (currentFp && nextFp && currentFp !== nextFp) return true;
+
+  const currentOrigin = extractSdpOriginSessionId(currentSdp);
+  const nextOrigin = extractSdpOriginSessionId(nextSdp);
+  if (currentOrigin && nextOrigin && currentOrigin !== nextOrigin) return true;
+
+  return false;
+}
+
+function rememberBounded(set, value, maxSize = 32) {
+  set.add(value);
+  if (set.size > maxSize) {
+    set.delete(set.values().next().value);
+  }
+}
+
+function createRequestId() {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }

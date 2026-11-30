@@ -184,6 +184,36 @@ same id, the room tears down the old session and builds a fresh one. Your
 signaling adapter owns expiring peers that disappear without a clean `leave()`
 (e.g. a crash) — see [docs/signaling.md](docs/signaling.md#reconnect-and-stale-presence).
 
+### Pair recovery and member state
+
+While a remote member remains in room presence, `P2PRoom` runs bounded
+session-level `pairRecovery` by default (`maxAttempts: 3`, exponential backoff
+from `1000ms` to `8000ms`; pass `pairRecovery: false` to disable automatic
+rebuilds). Failed initial pair startups, unrecovered connection failures, and
+exhausted `iceRecovery` attempts tear down the dead pair instead of leaving a
+`failed` session stuck in `room.pairs`, then rebuild a fresh session.
+
+Rooms also expose per-member connection state and a manual reconnect trigger:
+
+```js
+room.on('memberStateChange', ({ memberId, state }) => {
+  renderMemberStatus(memberId, state); // 'connecting' | 'connected' | 'disconnected' | 'reconnecting' | 'failed'
+});
+
+room.on('pairReconnectFailed', ({ memberId }) => {
+  showRetryButton(memberId, () => room.reconnectMember(memberId));
+});
+
+const states = room.memberStates(); // Map<string, MemberConnectionState>
+const current = room.getMemberState(memberId);
+```
+
+When one side rebuilds while the other still holds an old `RTCPeerConnection`,
+the room coordinates clean replacement automatically: a joiner rebuilds on an
+offer from a new remote `RTCPeerConnection`, and a rebuilding joiner requests a
+fresh initiator session over the optional `sendIceRestartRequest` signaling
+extension when available.
+
 Solid apps can use the `@kidlib/p2p/solid` adapter. See
 [docs/solidjs.md](docs/solidjs.md).
 
@@ -235,6 +265,16 @@ room.on('error', ({ memberId, error }) => {
 | `SIGNAL_BUFFER_LIMIT` | Joiner's early-signal buffer overflowed |
 | `ABORTED` | `signal` aborted; `error.name` stays `'AbortError'` |
 
+When `dataChannel: true` is combined with local or negotiated remote media
+(`localStream`, `getLocalStream`, `localTrackSlots`, or receive-only media),
+`dataChannelRequired` defaults to `false`: session startup does not block on
+the data channel, and once the peer connects, a stalled data channel emits a
+non-fatal `error` (`phase: 'datachannel'`,
+`error.code === 'DATA_CHANNEL_OPEN_TIMEOUT'`) without closing the media call.
+Pass `dataChannelOpenTimeoutMs: 0` to disable the timeout, or
+`dataChannelRequired: true` to require data-channel readiness during startup.
+Data-only sessions default to `dataChannelRequired: true`.
+
 ## Advanced: tuning senders / reading stats
 
 For tuning the library doesn't cover, use the underlying `RTCPeerConnection`:
@@ -242,16 +282,19 @@ For tuning the library doesn't cover, use the underlying `RTCPeerConnection`:
 `room.peerConnections()` (a `Map` snapshot keyed by member ID). A room emits
 `peerConnection` with `{ memberId, peerConnection }` once a member's
 connection is established and returned by `getPeerConnection()`. The entry is
-removed when the member leaves. A member who rejoins gets a new connection and
-a new event, so apply parameters from the event rather than once. A listed
-connection can still be `failed` or `closed` before the member leaves, so check
-`connectionState` before calling into it. The room does not catch errors from
-your handler; handle rejections from async listeners yourself.
+removed when the member leaves or its pair is torn down. A member who rejoins
+or rebuilds gets a new connection and a new event, so apply parameters from the
+event rather than once. A listed connection can still be `failed` or `closed`
+before teardown, so check `connectionState` before calling into it. The room
+does not catch errors from your handler; handle rejections from async listeners
+yourself.
 
-Each connection is created once per member and is not replaced by ICE
-restarts. Senders for reserved local track slots stay the same for the
-connection's lifetime, and `setLocalTrack()` uses `replaceTrack()`, which keeps
-any parameters you set. You don't need to reapply them after a track switch.
+Each connection lives for a single pair session: in-place ICE restarts reuse
+it, while a pair rebuild or rejoin replaces it and emits a new
+`peerConnection` event so you can reapply sender parameters. Senders for
+reserved local track slots stay the same for that connection's lifetime, and
+`setLocalTrack()` uses `replaceTrack()`, which keeps any parameters you set.
+You don't need to reapply them after a track switch.
 
 ```js
 room.on('peerConnection', async ({ peerConnection }) => {

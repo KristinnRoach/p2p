@@ -822,4 +822,203 @@ describe('P2P session helpers', () => {
       globalThis.RTCPeerConnection = OriginalRTCPeerConnection;
     }
   });
+
+  it('keeps a connected media session alive and emits a non-fatal error when the data channel times out', async () => {
+    const OriginalRTCPeerConnection = globalThis.RTCPeerConnection;
+    let latestPc;
+    const localStream = createVideoStream();
+
+    class FakePeerConnection extends EventTarget {
+      constructor() {
+        super();
+        latestPc = this;
+        this.connectionState = 'new';
+        this.signalingState = 'stable';
+        this.remoteDescription = null;
+        this.localDescription = null;
+        this.onicecandidate = null;
+      }
+
+      addTrack() {}
+
+      createDataChannel(label) {
+        const channel = new EventTarget();
+        channel.label = label;
+        channel.readyState = 'connecting';
+        channel.close = vi.fn();
+        channel.send = vi.fn();
+        return channel;
+      }
+
+      createOffer() {
+        return Promise.resolve({ type: 'offer', sdp: 'offer-sdp' });
+      }
+
+      setLocalDescription(description) {
+        this.localDescription = description;
+        this.signalingState = 'have-local-offer';
+        return Promise.resolve();
+      }
+
+      addIceCandidate() {
+        return Promise.resolve();
+      }
+
+      getReceivers() {
+        return [];
+      }
+
+      close() {
+        this.connectionState = 'closed';
+        this.signalingState = 'closed';
+      }
+    }
+
+    globalThis.RTCPeerConnection = FakePeerConnection;
+
+    try {
+      const session = await startP2PSession({
+        signaling: {
+          sendOffer: vi.fn(),
+          sendAnswer: vi.fn(),
+          onOffer: vi.fn(),
+          onAnswer: vi.fn(),
+          sendCandidate: vi.fn(),
+          onRemoteCandidate: vi.fn(),
+        },
+        localStream,
+        dataChannel: true,
+        dataChannelOpenTimeoutMs: 25,
+      });
+
+      const errors = [];
+      session.on('error', (detail) => errors.push(detail));
+
+      // Before connected, the non-fatal timer must not fire prematurely.
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      expect(errors).toHaveLength(0);
+      expect(session.state).toBe('connecting');
+
+      // Once connected, the timeout starts and emits a non-fatal error without closing media.
+      latestPc.connectionState = 'connected';
+      latestPc.dispatchEvent(new Event('connectionstatechange'));
+
+      await waitFor(() => errors.length === 1, 1000);
+      expect(errors[0]).toMatchObject({
+        phase: 'datachannel',
+        error: {
+          code: P2P_ERROR_CODES.DATA_CHANNEL_OPEN_TIMEOUT,
+          message: expect.stringMatching(/data channel open timed out/),
+        },
+      });
+      expect(session.state).toBe('connected');
+      expect(latestPc.connectionState).toBe('connected');
+
+      session.dispose();
+    } finally {
+      globalThis.RTCPeerConnection = OriginalRTCPeerConnection;
+      for (const track of localStream.getTracks()) track.stop();
+    }
+  });
+
+  it('disables the non-fatal data-channel timeout when dataChannelOpenTimeoutMs is 0', async () => {
+    const OriginalRTCPeerConnection = globalThis.RTCPeerConnection;
+    let latestPc;
+    const localStream = createVideoStream();
+
+    class FakePeerConnection extends EventTarget {
+      constructor() {
+        super();
+        latestPc = this;
+        this.connectionState = 'new';
+        this.signalingState = 'stable';
+        this.onicecandidate = null;
+      }
+
+      addTrack() {}
+
+      createDataChannel(label) {
+        const channel = new EventTarget();
+        channel.label = label;
+        channel.readyState = 'connecting';
+        channel.close = vi.fn();
+        channel.send = vi.fn();
+        return channel;
+      }
+
+      createOffer() {
+        return Promise.resolve({ type: 'offer', sdp: 'offer-sdp' });
+      }
+
+      setLocalDescription() {
+        return Promise.resolve();
+      }
+
+      addIceCandidate() {
+        return Promise.resolve();
+      }
+
+      getReceivers() {
+        return [];
+      }
+
+      close() {
+        this.connectionState = 'closed';
+      }
+    }
+
+    globalThis.RTCPeerConnection = FakePeerConnection;
+
+    try {
+      const session = await startP2PSession({
+        signaling: {
+          sendOffer: vi.fn(),
+          sendAnswer: vi.fn(),
+          onOffer: vi.fn(),
+          onAnswer: vi.fn(),
+          sendCandidate: vi.fn(),
+          onRemoteCandidate: vi.fn(),
+        },
+        localStream,
+        dataChannel: true,
+        dataChannelOpenTimeoutMs: 0,
+      });
+
+      const errors = [];
+      session.on('error', (detail) => errors.push(detail));
+
+      latestPc.connectionState = 'connected';
+      latestPc.dispatchEvent(new Event('connectionstatechange'));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(errors).toHaveLength(0);
+      expect(session.state).toBe('connected');
+      session.dispose();
+    } finally {
+      globalThis.RTCPeerConnection = OriginalRTCPeerConnection;
+      for (const track of localStream.getTracks()) track.stop();
+    }
+  });
+
+  it('allows opting into a fatal data-channel timeout on a media session via dataChannelRequired', async () => {
+    const { a } = createLoopbackSignaling();
+    const localStream = createVideoStream();
+
+    try {
+      await expect(
+        startP2PSession({
+          signaling: { ...a, sendOffer: async () => {} },
+          localStream,
+          dataChannel: true,
+          dataChannelRequired: true,
+          rtcConfig: loopbackRtcConfig,
+          dataChannelOpenTimeoutMs: 1,
+        }),
+      ).rejects.toMatchObject({
+        code: P2P_ERROR_CODES.DATA_CHANNEL_OPEN_TIMEOUT,
+      });
+    } finally {
+      for (const track of localStream.getTracks()) track.stop();
+    }
+  });
 });

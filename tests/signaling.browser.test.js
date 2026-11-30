@@ -478,4 +478,25 @@ describe('createRoomSignaling', () => {
     expect(source.cleanupSignaling).toHaveBeenCalledTimes(1);
     expect(signaling.close()).toBeUndefined();
   });
+
+  it('closes underlying relay peer signaling when wrapped by createRoomSignaling', () => {
+    const relayUnsubscribe = vi.fn();
+    const source = createRoomSource({
+      createPeerSignaling: ({ remotePeerId }) =>
+        createRelayPeerSignaling({
+          remotePeerId,
+          send: vi.fn(),
+          onMessage: () => relayUnsubscribe,
+        }),
+    });
+    const signaling = createRoomSignaling(source);
+    const pair = signaling.createPeerSignaling({
+      localPeerId: 'peer-a',
+      remotePeerId: 'peer-b',
+    });
+
+    pair.close();
+    expect(relayUnsubscribe).toHaveBeenCalledTimes(1);
+    signaling.close();
+  });
 });

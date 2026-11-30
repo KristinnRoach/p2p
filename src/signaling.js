@@ -109,24 +109,18 @@ export function createPairSignaling(source) {
     close() {
       if (closed) return;
       closed = true;
-      let firstError;
-      let hasError = false;
+      const { capture, finish } = createCleanupCollector();
 
       for (const unsubscribe of [...subscriptions]) {
-        try {
-          unsubscribe();
-        } catch (error) {
-          if (!hasError) {
-            firstError = error;
-            hasError = true;
-          }
-        }
+        capture(unsubscribe);
+      }
+      subscriptions.clear();
+
+      if (typeof source.close === 'function') {
+        capture(() => source.close());
       }
 
-      subscriptions.clear();
-      if (hasError) {
-        throw firstError;
-      }
+      return finish();
     },
   };
   if (

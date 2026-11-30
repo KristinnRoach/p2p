@@ -735,7 +735,11 @@ export class Peer extends EventTarget {
   }
 
   _willScheduleIceRecovery() {
-    if (!this._iceRecovery.options || !this._iceRecovery.initiallyConnected) {
+    if (
+      !this._iceRecovery.options ||
+      !this._iceRecovery.initiallyConnected ||
+      this._iceRecovery.exhausted
+    ) {
       return false;
     }
     return (

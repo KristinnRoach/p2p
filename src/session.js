@@ -63,11 +63,20 @@ class P2PSession extends EventTarget {
       startTimeoutMs = 0,
       connectedTimeoutMs = 0,
       dataChannelOpenTimeoutMs = dataChannel ? 10000 : 0,
+      dataChannelRequired,
       signal = null,
       onRemoteStream = null,
       onRemoteTrack = null,
       onDataChannel = null,
     } = options;
+
+    this._hasLocalMedia =
+      Boolean(localStream) ||
+      (Array.isArray(localTrackSlots) && localTrackSlots.length > 0);
+    this._dataChannelRequired =
+      dataChannelRequired !== undefined
+        ? Boolean(dataChannelRequired)
+        : undefined;
 
     this.peer = new Peer({
       role,
@@ -84,6 +93,8 @@ class P2PSession extends EventTarget {
       _iceServersManager,
     });
     this._remoteStream = null;
+    this._disposed = false;
+    this._dcWatchCleanup = null;
     this._cleanups = [];
     this._listenerMap = new Map();
 
@@ -146,7 +157,15 @@ class P2PSession extends EventTarget {
     return this.peer.setLocalTrack(slotId, track);
   }
 
+  /** @internal Whether the peer will run ICE recovery for its current failure. */
+  _willScheduleIceRecovery() {
+    return this.peer._willScheduleIceRecovery();
+  }
+
   dispose() {
+    this._disposed = true;
+    this._dcWatchCleanup?.();
+    this._dcWatchCleanup = null;
     this.peer.dispose();
     for (const cleanup of this._cleanups.splice(0)) {
       cleanup();
@@ -226,18 +245,162 @@ class P2PSession extends EventTarget {
   async _start(options) {
     await this.peer.start(options);
     if (options.dataChannelOpenTimeoutMs > 0) {
-      await this._waitForDataChannelOpen(
-        options.dataChannelOpenTimeoutMs,
-        options.signal,
-      );
+      const requireDataChannel =
+        this._dataChannelRequired ?? !this._hasMedia();
+      if (requireDataChannel) {
+        await this._waitForDataChannelOpen(
+          options.dataChannelOpenTimeoutMs,
+          options.signal,
+        );
+      } else {
+        this._watchDataChannelOpen(
+          options.dataChannelOpenTimeoutMs,
+          options.signal,
+        );
+      }
     }
+  }
+
+  _hasMedia() {
+    if (this._hasLocalMedia || this._remoteStream) return true;
+    // Every negotiated transceiver (incl. receive-only) exposes a receiver.
+    const pc = this.peer.pc;
+    return (
+      typeof pc?.getReceivers === 'function' &&
+      pc.getReceivers().some((receiver) => Boolean(receiver?.track))
+    );
+  }
+
+  _observeDataChannelOpen({
+    timeoutMs,
+    signal = null,
+    startOnConnected = false,
+    failOnError = false,
+    onOpen = () => {},
+    onFailure = () => {},
+    onTerminal = () => {},
+    onAbort = () => {},
+  }) {
+    let done = false;
+    let timer = null;
+    let offOpen = () => {};
+    let offClose = () => {};
+    let offError = () => {};
+    let offState = () => {};
+    let abortCleanup = () => {};
+
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      offOpen();
+      offClose();
+      offError();
+      offState();
+      abortCleanup();
+    };
+
+    const startTimer = () => {
+      if (done || timer) return;
+      timer = setTimeout(() => {
+        cleanup();
+        onFailure(
+          createP2PError(
+            `P2PSession: data channel open timed out after ${timeoutMs}ms`,
+            P2P_ERROR_CODES.DATA_CHANNEL_OPEN_TIMEOUT,
+          ),
+        );
+      }, timeoutMs);
+    };
+
+    offOpen = this.once('open', () => {
+      cleanup();
+      onOpen();
+    });
+    offClose = this.once('close', () => {
+      cleanup();
+      onFailure(createDataChannelClosedError());
+    });
+    if (failOnError) {
+      offError = this.once('error', ({ error }) => {
+        cleanup();
+        onFailure(error);
+      });
+    }
+    offState = this.on('statechange', ({ state }) => {
+      if (startOnConnected && state === PEER_STATES.CONNECTED) {
+        startTimer();
+        return;
+      }
+      const terminalError = getTerminalPeerError(state);
+      if (terminalError) {
+        cleanup();
+        onTerminal(terminalError);
+      }
+    });
+    if (signal) {
+      const abortHandler = () => {
+        cleanup();
+        onAbort(createAbortError('P2PSession: aborted'));
+      };
+      signal.addEventListener('abort', abortHandler, { once: true });
+      abortCleanup = () => {
+        signal.removeEventListener('abort', abortHandler);
+      };
+    }
+
+    if (!startOnConnected || this.peer.state === PEER_STATES.CONNECTED) {
+      startTimer();
+    }
+
+    return cleanup;
+  }
+
+  _watchDataChannelOpen(timeoutMs, signal = null) {
+    if (this._disposed || signal?.aborted) return;
+    const readyState = this.peer.dataChannel?.readyState;
+    if (readyState === 'open') return;
+    if (getTerminalPeerError(this.peer.state)) return;
+
+    this._dcWatchCleanup?.();
+    const emitNonFatalError = (error) => {
+      this._dcWatchCleanup = null;
+      if (
+        this._disposed ||
+        this.peer.dataChannel?.readyState === 'open' ||
+        getTerminalPeerError(this.peer.state)
+      ) {
+        return;
+      }
+      this._emit('error', { error, phase: 'datachannel' });
+    };
+
+    if (readyState === 'closing' || readyState === 'closed') {
+      queueMicrotask(() => emitNonFatalError(createDataChannelClosedError()));
+      return;
+    }
+
+    const clearCleanup = () => {
+      this._dcWatchCleanup = null;
+    };
+    this._dcWatchCleanup = this._observeDataChannelOpen({
+      timeoutMs,
+      signal,
+      startOnConnected: true,
+      failOnError: false,
+      onOpen: clearCleanup,
+      onFailure: emitNonFatalError,
+      onTerminal: clearCleanup,
+      onAbort: clearCleanup,
+    });
   }
 
   _waitForDataChannelOpen(timeoutMs, signal = null) {
     const readyState = this.peer.dataChannel?.readyState;
-    if (readyState === 'open') {
-      return Promise.resolve();
-    }
+    if (readyState === 'open') return Promise.resolve();
     if (readyState === 'closing' || readyState === 'closed') {
       return Promise.reject(createDataChannelClosedError());
     }
@@ -245,66 +408,19 @@ class P2PSession extends EventTarget {
       return Promise.reject(createAbortError('P2PSession: aborted'));
     }
     const terminalError = getTerminalPeerError(this.peer.state);
-    if (terminalError) {
-      return Promise.reject(terminalError);
-    }
+    if (terminalError) return Promise.reject(terminalError);
+
     return new Promise((resolve, reject) => {
-      let timer = null;
-      let offOpen = () => {};
-      let offClose = () => {};
-      let offError = () => {};
-      let offState = () => {};
-      let abortCleanup = () => {};
-
-      const cleanup = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        offOpen();
-        offClose();
-        offError();
-        offState();
-        abortCleanup();
-      };
-      const fail = (error) => {
-        cleanup();
-        reject(error);
-      };
-
-      offOpen = this.once('open', () => {
-        cleanup();
-        resolve();
+      this._observeDataChannelOpen({
+        timeoutMs,
+        signal,
+        startOnConnected: false,
+        failOnError: true,
+        onOpen: resolve,
+        onFailure: reject,
+        onTerminal: reject,
+        onAbort: reject,
       });
-      offClose = this.once('close', () => {
-        fail(createDataChannelClosedError());
-      });
-      offError = this.once('error', ({ error }) => {
-        fail(error);
-      });
-      offState = this.on('statechange', ({ state }) => {
-        const error = getTerminalPeerError(state);
-        if (error) {
-          fail(error);
-        }
-      });
-      if (signal) {
-        const abortHandler = () => {
-          fail(createAbortError('P2PSession: aborted'));
-        };
-        signal.addEventListener('abort', abortHandler, { once: true });
-        abortCleanup = () => {
-          signal.removeEventListener('abort', abortHandler);
-        };
-      }
-      timer = setTimeout(() => {
-        fail(
-          createP2PError(
-            `P2PSession: data channel open timed out after ${timeoutMs}ms`,
-            P2P_ERROR_CODES.DATA_CHANNEL_OPEN_TIMEOUT,
-          ),
-        );
-      }, timeoutMs);
     });
   }
 

@@ -18,16 +18,18 @@ export interface RtcSignalingSource extends IceTransport {
     callback: (answer: RTCSessionDescriptionInit) => void,
   ): void | (() => void);
   sendIceRestartRequest?(
-    request: { requestId: string },
+    request: { requestId: string; rebuild?: boolean },
   ): void | Promise<void>;
   onIceRestartRequest?(
-    callback: (request: { requestId: string }) => void,
+    callback: (request: { requestId: string; rebuild?: boolean }) => void,
   ): void | (() => void);
+  /** Release transport resources; called when the pair signaling closes. */
+  close?(): void | Promise<void>;
 }
 
 /** Normalized pair signaling returned by {@link createPairSignaling} — close always provided. */
 export interface RtcPairSignaling extends RtcSignalingSource {
-  close(): void;
+  close(): void | Promise<void>;
 }
 
 export type PeerState =
@@ -187,7 +189,18 @@ export interface P2PSessionOptions {
   iceServersRefreshMarginMs?: number;
   startTimeoutMs?: number;
   connectedTimeoutMs?: number;
+  /**
+   * Milliseconds to wait for the data channel to open. Defaults to `10000` when
+   * `dataChannel` is true, or `0` otherwise. Pass `0` to disable the timeout.
+   */
   dataChannelOpenTimeoutMs?: number;
+  /**
+   * Whether data-channel readiness is required during session startup.
+   * Defaults to `false` when local or negotiated remote media is present so a
+   * stalled data channel emits a non-fatal `error` without tearing down media,
+   * and `true` for data-only sessions.
+   */
+  dataChannelRequired?: boolean;
   signal?: AbortSignal | null;
   onRemoteStream?: (detail: RemoteStreamDetail, event: CustomEvent) => void;
   onRemoteTrack?: (detail: RemoteStreamDetail, event: CustomEvent) => void;
@@ -230,7 +243,7 @@ export type RelaySignalingEnvelope =
   | { kind: 'candidate'; candidate: RTCIceCandidateInit }
   | {
       kind: 'ice-restart-request';
-      iceRestartRequest: { requestId: string };
+      iceRestartRequest: { requestId: string; rebuild?: boolean };
     };
 
 export interface RelayPeerSignalingOptions {
@@ -359,6 +372,60 @@ export interface RoomIceReconnectFailedDetail
   peerId: string;
 }
 
+export type MemberConnectionState =
+  | 'connecting'
+  | 'connected'
+  | 'disconnected'
+  | 'reconnecting'
+  | 'failed';
+
+export interface MemberStateChangeDetail {
+  memberId: string;
+  state: MemberConnectionState;
+  previous: MemberConnectionState | null;
+}
+
+export interface PairRecoveryOptions {
+  maxAttempts?: number;
+  initialBackoffMs?: number;
+  backoffFactor?: number;
+  maxBackoffMs?: number;
+}
+
+export type PairRecoveryConfig = boolean | PairRecoveryOptions;
+
+export type PairRecoveryReason =
+  | 'start-failed'
+  | 'connection-failed'
+  | 'ice-reconnect-failed'
+  | 'remote-replaced'
+  | 'manual';
+
+export interface RoomPairReconnectingDetail {
+  memberId: string;
+  peerId: string;
+  attempt: number;
+  maxAttempts: number;
+  reason: PairRecoveryReason;
+  nextDelayMs: number;
+}
+
+export interface RoomPairReconnectedDetail {
+  memberId: string;
+  peerId: string;
+  attempt: number;
+  durationMs: number;
+  reason: PairRecoveryReason;
+}
+
+export interface RoomPairReconnectFailedDetail {
+  memberId: string;
+  peerId: string;
+  attempts: number;
+  reason: PairRecoveryReason;
+  error: Error;
+}
+
 export interface LocalStreamDetail {
   stream: MediaStream;
 }
@@ -405,6 +472,7 @@ export interface P2PRoomEvents {
   memberStream: MemberStreamDetail;
   memberStreamRemoved: MemberStreamRemovedDetail;
   memberTrack: MemberStreamDetail;
+  memberStateChange: MemberStateChangeDetail;
   membersChanged: MembersChangedDetail;
   /** Local peer is the only remaining member (fires when the last remote member leaves). */
   alone: AloneDetail;
@@ -428,6 +496,9 @@ export interface P2PRoomEvents {
   iceReconnecting: RoomIceReconnectingDetail;
   iceReconnected: RoomIceReconnectedDetail;
   iceReconnectFailed: RoomIceReconnectFailedDetail;
+  pairReconnecting: RoomPairReconnectingDetail;
+  pairReconnected: RoomPairReconnectedDetail;
+  pairReconnectFailed: RoomPairReconnectFailedDetail;
   /** A member's connection is established and listed by getPeerConnection(). */
   peerConnection: RoomPeerConnectionDetail;
   error: PeerErrorDetail;
@@ -450,7 +521,17 @@ export interface P2PRoomOptions {
   audioOnly?: boolean;
   dataChannel?: boolean;
   dataChannelLabel?: string;
+  /**
+   * Milliseconds to wait for each pair's data channel to open. Defaults to
+   * `10000` when `dataChannel` is true, or `0` otherwise. Pass `0` to disable.
+   */
   dataChannelOpenTimeoutMs?: number;
+  /**
+   * Whether data-channel readiness is required during pair startup. Defaults
+   * to `false` when local or negotiated remote media is present, and `true`
+   * for data-only rooms.
+   */
+  dataChannelRequired?: boolean;
   memberCapacity?: number;
   presenceData?: P2PRoomPresenceData;
   /** Dispose the room automatically when the last remote member leaves. Default false. */
@@ -459,6 +540,11 @@ export interface P2PRoomOptions {
   maxPeers?: number;
   rtcConfig?: RTCConfiguration;
   iceRecovery?: IceRecoveryConfig;
+  /**
+   * Bounded session-level pair rebuild recovery while a member stays in room
+   * presence. Enabled by default (`maxAttempts: 3`); pass `false` to disable.
+   */
+  pairRecovery?: PairRecoveryConfig;
   iceServersProvider?: IceServersProvider;
   iceServersRefreshMarginMs?: number;
   startTimeoutMs?: number;
@@ -473,6 +559,10 @@ export interface P2PRoomOptions {
   onMemberLeft?: (detail: MemberLeftDetail, event: CustomEvent) => void;
   onMemberStreamRemoved?: (
     detail: MemberStreamRemovedDetail,
+    event: CustomEvent,
+  ) => void;
+  onMemberStateChange?: (
+    detail: MemberStateChangeDetail,
     event: CustomEvent,
   ) => void;
   onAlone?: (detail: AloneDetail, event: CustomEvent) => void;
@@ -519,6 +609,18 @@ export interface P2PRoomOptions {
     detail: RoomIceReconnectFailedDetail,
     event: CustomEvent,
   ) => void;
+  onPairReconnecting?: (
+    detail: RoomPairReconnectingDetail,
+    event: CustomEvent,
+  ) => void;
+  onPairReconnected?: (
+    detail: RoomPairReconnectedDetail,
+    event: CustomEvent,
+  ) => void;
+  onPairReconnectFailed?: (
+    detail: RoomPairReconnectFailedDetail,
+    event: CustomEvent,
+  ) => void;
   onPeerConnection?: (
     detail: RoomPeerConnectionDetail,
     event: CustomEvent,
@@ -562,6 +664,12 @@ export declare class P2PRoom extends EventTarget {
   getPeerConnection(memberId: string): RTCPeerConnection | null;
   /** Snapshot of connected members' RTCPeerConnections, keyed by memberId. */
   peerConnections(): Map<string, RTCPeerConnection>;
+  /** Current connection state for a remote member in presence, or null. */
+  getMemberState(memberId: string): MemberConnectionState | null;
+  /** Snapshot of tracked remote members' connection states, keyed by memberId. */
+  memberStates(): Map<string, MemberConnectionState>;
+  /** Tear down any existing pair for a present member and rebuild a fresh session. */
+  reconnectMember(memberId: string): Promise<void>;
   leave(): Promise<void>;
   send(memberId: string, data: unknown): void;
   broadcast(data: unknown): number;

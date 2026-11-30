@@ -1,5 +1,6 @@
 import type { Accessor } from 'solid-js';
 import type {
+  MemberConnectionState,
   P2PRoom,
   P2PRoomOptions,
   P2PRoomPresenceMember,
@@ -36,10 +37,12 @@ export interface SolidP2PRoom {
   readonly memberCapacity: Accessor<number | undefined>;
   readonly isFull: Accessor<boolean>;
   readonly dataChannels: Accessor<Map<string, RTCDataChannel>>;
+  readonly memberStates: Accessor<Map<string, MemberConnectionState>>;
   watch(options: P2PRoomOptions): Promise<P2PRoom | undefined>;
   join(options: P2PRoomOptions): Promise<P2PRoom | undefined>;
   leave(): Promise<void>;
   dispose(): Promise<void>;
+  reconnectMember(memberId: string): Promise<void>;
   send(memberId: string, data: unknown): void;
   broadcast(data: unknown): number;
 }
