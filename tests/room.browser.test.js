@@ -3035,6 +3035,59 @@ describe('P2PRoom', () => {
       await room.dispose();
     });
 
+    it('allows a final remote attempt again after the member reconnects', async () => {
+      vi.useFakeTimers();
+      const recovered = createResolvedSession();
+      sessionMocks.startP2PSession
+        .mockResolvedValueOnce(createResolvedSession())
+        .mockRejectedValueOnce(new Error('start failed'))
+        .mockRejectedValueOnce(new Error('start failed'))
+        .mockResolvedValueOnce(recovered)
+        .mockRejectedValue(new Error('start failed'));
+
+      let restartHandler = null;
+      const signaling = createTestRoomSignaling({
+        createPeerSignaling: vi.fn(() => ({
+          ...createPairSignaling(),
+          sendIceRestartRequest: vi.fn(),
+          onIceRestartRequest: vi.fn((callback) => {
+            restartHandler = callback;
+          }),
+        })),
+      });
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'a',
+        pairRecovery: { maxAttempts: 2, initialBackoffMs: 1000 },
+      });
+      signaling.emitPeers(['a', 'b']);
+      await vi.advanceTimersByTimeAsync(0);
+
+      restartHandler({ requestId: 'r1', rebuild: true });
+      await vi.advanceTimersByTimeAsync(0);
+      restartHandler({ requestId: 'r2', rebuild: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(room.getMemberState('b')).toBe('failed');
+
+      // The final remote attempt succeeds.
+      restartHandler({ requestId: 'r3', rebuild: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(room.getMemberState('b')).toBe('connected');
+
+      // A later local failure exhausts a new episode.
+      recovered.emit('disconnected', { reason: 'failed' });
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(room.getMemberState('b')).toBe('failed');
+      const calls = sessionMocks.startP2PSession.mock.calls.length;
+
+      // That episode still gets its own final remote attempt.
+      restartHandler({ requestId: 'r4', rebuild: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(calls + 1);
+
+      await room.dispose();
+    });
+
     it('ignores a replayed failed offer while a fresh remote connection is active', async () => {
       vi.useFakeTimers();
       let rawOnOffer = null;

@@ -1546,6 +1546,7 @@ export class P2PRoom extends EventTarget {
       recovery.active = false;
       recovery.attempt = 0;
       recovery.reason = null;
+      recovery.finalRemoteAttemptUsed = false;
       this._clearRecoveryTimer(memberId);
     }
     this._setMemberState(memberId, 'connected');
