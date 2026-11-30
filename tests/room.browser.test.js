@@ -3035,6 +3035,34 @@ describe('P2PRoom', () => {
       await room.dispose();
     });
 
+    it('rejects a manual reconnect superseded from a peerConnection listener', async () => {
+      const first = createResolvedSession();
+      const second = createResolvedSession();
+      const third = createResolvedSession();
+      sessionMocks.startP2PSession
+        .mockResolvedValueOnce(first)
+        .mockResolvedValueOnce(second)
+        .mockResolvedValueOnce(third);
+
+      const signaling = createTestRoomSignaling();
+      const room = await joinP2PRoom({ signaling, peerId: 'a' });
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+
+      let nested = null;
+      room.on('peerConnection', () => {
+        if (room.pairs.get('b') === second) nested = room.reconnectMember('b');
+      });
+
+      await expect(room.reconnectMember('b')).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      await expect(nested).resolves.toBeUndefined();
+      expect(room.pairs.get('b')).toBe(third);
+
+      await room.dispose();
+    });
+
     it('allows a final remote attempt again after the member reconnects', async () => {
       vi.useFakeTimers();
       const recovered = createResolvedSession();

@@ -947,7 +947,10 @@ export class P2PRoom extends EventTarget {
           memberId: remoteMemberId,
           peerConnection: pair.peerConnection,
         });
-        if (!isCurrent()) return;
+        if (!isCurrent()) {
+          if (propagateRejection) throw createAbortError();
+          return;
+        }
         if (pair.dataChannel) {
           this._bindDataChannel(remoteMemberId, pair.dataChannel);
         }
