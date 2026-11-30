@@ -121,6 +121,7 @@ export function useP2PRoom() {
   const [memberCapacity, setMemberCapacity] = createSignal();
   const [isFull, setIsFull] = createSignal(false);
   const [dataChannels, setDataChannels] = createSignal(new Map());
+  const [memberStates, setMemberStates] = createSignal(new Map());
   let listenerCleanup = null;
   // minted per watch()/dispose() request; creation compares it to spot
   // supersession, having no owned room yet to compare identity against
@@ -180,6 +181,7 @@ export function useP2PRoom() {
     setMemberCapacity(undefined);
     setIsFull(false);
     setDataChannels(new Map());
+    setMemberStates(new Map());
   }
 
   function disposeCurrentRoom(nextState = 'idle') {
@@ -203,6 +205,7 @@ export function useP2PRoom() {
     setMemberCapacity(nextRoom.memberCapacity);
     setIsFull(nextRoom.isFull);
     setDataChannels(new Map(nextRoom.dataChannels));
+    setMemberStates(new Map(nextRoom.memberStates?.() ?? []));
   }
 
   function updateMembership(nextRoom) {
@@ -245,9 +248,13 @@ export function useP2PRoom() {
           return next;
         }),
       ),
-      nextRoom.on('memberLeft', () =>
-        setDataChannels(new Map(nextRoom.dataChannels)),
+      nextRoom.on('memberStateChange', () =>
+        setMemberStates(new Map(nextRoom.memberStates?.() ?? [])),
       ),
+      nextRoom.on('memberLeft', () => {
+        setDataChannels(new Map(nextRoom.dataChannels));
+        setMemberStates(new Map(nextRoom.memberStates?.() ?? []));
+      }),
     ];
 
     return () => cleanups.forEach((cleanup) => cleanup());
@@ -351,7 +358,17 @@ export function useP2PRoom() {
     leave,
     dispose,
     dataChannels,
+    memberStates,
     watch: (options) => watchRoom(options),
+    reconnectMember: (memberId) => {
+      const current = room();
+      if (!current) {
+        return Promise.reject(
+          new Error('useP2PRoom.reconnectMember: room is not active'),
+        );
+      }
+      return current.reconnectMember(memberId);
+    },
     send: (memberId, data) => room()?.send(memberId, data),
     broadcast: (data) => room()?.broadcast(data) ?? noopBroadcast(),
   };

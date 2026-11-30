@@ -29,6 +29,11 @@ function createFakeRoom(overrides = {}) {
     memberCapacity: 4,
     isFull: false,
     dataChannels: new Map(),
+    _memberStates: new Map(),
+    memberStates() {
+      return new Map(room._memberStates);
+    },
+    reconnectMember: vi.fn(async () => {}),
     join: vi.fn(async () => {
       room.state = 'joined';
       room.emit('statechange', { previous: 'watching', state: 'joined' });
@@ -796,6 +801,43 @@ describe('useP2PRoom', () => {
     expect(solidRoom.state()).toBe('idle');
     expect(solidRoom.memberCount()).toBe(0);
 
+    dispose();
+  });
+
+  it('tracks memberStates and delegates reconnectMember', async () => {
+    const fakeRoom = createFakeRoom();
+    roomMocks.watchP2PRoom.mockResolvedValue(fakeRoom);
+
+    let solidRoom;
+    const dispose = createRoot((dispose) => {
+      solidRoom = useP2PRoom();
+      return dispose;
+    });
+
+    await expect(solidRoom.reconnectMember('peer-b')).rejects.toThrow(
+      /room is not active/,
+    );
+
+    await solidRoom.join({ signaling: {}, peerId: 'peer-a' });
+    expect(solidRoom.memberStates().size).toBe(0);
+
+    fakeRoom._memberStates.set('peer-b', 'reconnecting');
+    fakeRoom.emit('memberStateChange', {
+      memberId: 'peer-b',
+      state: 'reconnecting',
+      previous: 'connecting',
+    });
+    expect(solidRoom.memberStates().get('peer-b')).toBe('reconnecting');
+
+    await solidRoom.reconnectMember('peer-b');
+    expect(fakeRoom.reconnectMember).toHaveBeenCalledWith('peer-b');
+
+    fakeRoom._memberStates.delete('peer-b');
+    fakeRoom.emit('memberLeft', { memberId: 'peer-b', stream: null });
+    expect(solidRoom.memberStates().has('peer-b')).toBe(false);
+
+    await solidRoom.dispose();
+    expect(solidRoom.memberStates().size).toBe(0);
     dispose();
   });
 });

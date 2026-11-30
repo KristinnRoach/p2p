@@ -78,6 +78,7 @@ function createDeferred() {
 function createResolvedSession() {
   const listeners = new Map();
   return {
+    state: 'connected',
     dispose: vi.fn(),
     dataChannel: null,
     setLocalTrack: vi.fn(),
@@ -1997,5 +1998,826 @@ describe('P2PRoom', () => {
     expect(signaling.join).not.toHaveBeenCalled();
 
     await room.dispose();
+  });
+
+  describe('pair recovery and member state', () => {
+    it('retries failed initial pair connections with bounded backoff while the member stays present', async () => {
+      vi.useFakeTimers();
+      const firstError = new Error('initial failure');
+      const recoveredSession = createResolvedSession();
+      sessionMocks.startP2PSession
+        .mockRejectedValueOnce(firstError)
+        .mockResolvedValueOnce(recoveredSession);
+
+      const signaling = createTestRoomSignaling();
+      const joined = [];
+      const left = [];
+      const states = [];
+      const reconnecting = [];
+      const reconnected = [];
+
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'a',
+        pairRecovery: {
+          maxAttempts: 3,
+          initialBackoffMs: 100,
+          backoffFactor: 2,
+          maxBackoffMs: 1000,
+        },
+        onMemberJoined: (detail) => joined.push(detail.memberId),
+        onMemberLeft: (detail) => left.push(detail.memberId),
+        onMemberStateChange: (detail) => states.push(detail),
+        onPairReconnecting: (detail) => reconnecting.push(detail),
+        onPairReconnected: (detail) => reconnected.push(detail),
+      });
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(1);
+      expect(room.pairs.has('b')).toBe(false);
+      expect(room.getMemberState('b')).toBe('reconnecting');
+      expect(reconnecting).toEqual([
+        {
+          memberId: 'b',
+          peerId: 'b',
+          attempt: 1,
+          maxAttempts: 3,
+          reason: 'start-failed',
+          nextDelayMs: 100,
+        },
+      ]);
+
+      // Routine presence metadata updates must not interrupt recovery backoff.
+      signaling.emitPeers([
+        { memberId: 'a' },
+        { memberId: 'b', data: { muted: true } },
+      ]);
+      await flushAsyncWork();
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(100);
+      await flushAsyncWork();
+
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(2);
+      expect(room.pairs.get('b')).toBe(recoveredSession);
+      expect(room.getMemberState('b')).toBe('connected');
+      expect(room.memberStates().get('b')).toBe('connected');
+      expect(joined).toEqual(['b']);
+      expect(left).toEqual([]);
+      expect(reconnected).toEqual([
+        expect.objectContaining({
+          memberId: 'b',
+          peerId: 'b',
+          attempt: 1,
+          reason: 'start-failed',
+        }),
+      ]);
+      expect(states.map((entry) => entry.state)).toEqual([
+        'connecting',
+        'reconnecting',
+        'connected',
+      ]);
+
+      await room.dispose();
+    });
+
+    it('exhausts bounded pair recovery and leaves the member in failed state without a stuck pair', async () => {
+      vi.useFakeTimers();
+      const failure = new Error('unreachable');
+      sessionMocks.startP2PSession.mockRejectedValue(failure);
+
+      const signaling = createTestRoomSignaling();
+      const reconnecting = [];
+      const failed = [];
+      const left = [];
+
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'a',
+        pairRecovery: {
+          maxAttempts: 2,
+          initialBackoffMs: 50,
+          backoffFactor: 2,
+          maxBackoffMs: 500,
+        },
+        onPairReconnecting: (detail) => reconnecting.push(detail),
+        onPairReconnectFailed: (detail) => failed.push(detail),
+        onMemberLeft: (detail) => left.push(detail),
+      });
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+      expect(reconnecting).toHaveLength(1);
+      expect(reconnecting[0].nextDelayMs).toBe(50);
+
+      await vi.advanceTimersByTimeAsync(50);
+      await flushAsyncWork();
+      expect(reconnecting).toHaveLength(2);
+      expect(reconnecting[1].nextDelayMs).toBe(100);
+
+      await vi.advanceTimersByTimeAsync(100);
+      await flushAsyncWork();
+
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(3);
+      expect(room.pairs.has('b')).toBe(false);
+      expect(room.getMemberState('b')).toBe('failed');
+      expect(failed).toEqual([
+        {
+          memberId: 'b',
+          peerId: 'b',
+          attempts: 2,
+          reason: 'start-failed',
+          error: failure,
+        },
+      ]);
+      expect(left).toHaveLength(0);
+
+      // Presence updates keep the member in failed state instead of retrying automatically.
+      signaling.emitPeers([
+        { memberId: 'a' },
+        { memberId: 'b', data: { muted: true } },
+      ]);
+      await flushAsyncWork();
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(3);
+
+      // Leaving presence cleans up the failed member and emits memberLeft.
+      signaling.emitPeers(['a']);
+      await flushAsyncWork();
+      expect(room.getMemberState('b')).toBeNull();
+      expect(left).toHaveLength(1);
+      expect(left[0].memberId).toBe('b');
+
+      await room.dispose();
+    });
+
+    it('falls back from exhausted ICE recovery to a clean session rebuild', async () => {
+      vi.useFakeTimers();
+      const initialSession = createResolvedSession();
+      const rebuiltSession = createResolvedSession();
+      sessionMocks.startP2PSession
+        .mockResolvedValueOnce(initialSession)
+        .mockResolvedValueOnce(rebuiltSession);
+
+      const signaling = createTestRoomSignaling();
+      const iceFailed = [];
+      const pairReconnecting = [];
+      const pairReconnected = [];
+
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'a',
+        iceRecovery: { maxAttempts: 2 },
+        pairRecovery: { maxAttempts: 2, initialBackoffMs: 50 },
+        onIceReconnectFailed: (detail) => iceFailed.push(detail),
+        onPairReconnecting: (detail) => pairReconnecting.push(detail),
+        onPairReconnected: (detail) => pairReconnected.push(detail),
+      });
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+      expect(room.pairs.get('b')).toBe(initialSession);
+      expect(room.getMemberState('b')).toBe('connected');
+
+      const iceError = new Error('ICE failed');
+      initialSession.emit('iceReconnectFailed', {
+        attempts: 2,
+        reason: 'failed',
+        error: iceError,
+      });
+
+      expect(iceFailed).toHaveLength(1);
+      expect(initialSession.dispose).toHaveBeenCalledOnce();
+      expect(room.pairs.has('b')).toBe(false);
+      expect(room.getMemberState('b')).toBe('reconnecting');
+      expect(pairReconnecting).toEqual([
+        {
+          memberId: 'b',
+          peerId: 'b',
+          attempt: 1,
+          maxAttempts: 2,
+          reason: 'ice-reconnect-failed',
+          nextDelayMs: 50,
+        },
+      ]);
+
+      await vi.advanceTimersByTimeAsync(50);
+      await flushAsyncWork();
+
+      expect(room.pairs.get('b')).toBe(rebuiltSession);
+      expect(room.getMemberState('b')).toBe('connected');
+      expect(pairReconnected).toEqual([
+        expect.objectContaining({
+          memberId: 'b',
+          attempt: 1,
+          reason: 'ice-reconnect-failed',
+        }),
+      ]);
+
+      await room.dispose();
+    });
+
+    it('tears down a failed pair without automatic retries when pairRecovery is false', async () => {
+      const initialSession = createResolvedSession();
+      sessionMocks.startP2PSession.mockResolvedValueOnce(initialSession);
+      const signaling = createTestRoomSignaling();
+
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'a',
+        pairRecovery: false,
+      });
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+      expect(room.pairs.get('b')).toBe(initialSession);
+
+      initialSession.emit('disconnected', {
+        reason: 'failed',
+        iceRecoveryScheduled: false,
+      });
+
+      expect(initialSession.dispose).toHaveBeenCalledOnce();
+      expect(room.pairs.has('b')).toBe(false);
+      expect(room.getMemberState('b')).toBe('failed');
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(1);
+
+      await room.dispose();
+    });
+
+    it('supports manual reconnectMember and sends a rebuild request from the joiner', async () => {
+      const initialSession = createResolvedSession();
+      const rebuiltSession = createResolvedSession();
+      sessionMocks.joinP2PSession
+        .mockResolvedValueOnce(initialSession)
+        .mockResolvedValueOnce(rebuiltSession);
+
+      const sendIceRestartRequest = vi.fn();
+      const signaling = createTestRoomSignaling({
+        createPeerSignaling: vi.fn(() => ({
+          ...createPairSignaling(),
+          sendIceRestartRequest,
+          onIceRestartRequest: vi.fn(),
+        })),
+      });
+
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'b',
+        pairRecovery: false,
+      });
+
+      await expect(room.reconnectMember('a')).rejects.toThrow(
+        /is not in the room/,
+      );
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+      expect(room.pairs.get('a')).toBe(initialSession);
+      expect(sendIceRestartRequest).not.toHaveBeenCalled();
+
+      // Simulate pair failure leaving member in failed state.
+      initialSession.emit('disconnected', {
+        reason: 'failed',
+        iceRecoveryScheduled: false,
+      });
+      expect(room.getMemberState('a')).toBe('failed');
+
+      await room.reconnectMember('a');
+      await flushAsyncWork();
+
+      expect(room.pairs.get('a')).toBe(rebuiltSession);
+      expect(room.getMemberState('a')).toBe('connected');
+      expect(sendIceRestartRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          requestId: expect.any(String),
+          rebuild: true,
+        }),
+      );
+
+      await expect(room.reconnectMember('b')).rejects.toThrow(/invalid member/);
+
+      await room.dispose();
+      await expect(room.reconnectMember('a')).rejects.toThrow(/room is closed/);
+    });
+
+    it('rebuilds the initiator pair once per deduplicated remote rebuild request', async () => {
+      const initialSession = createResolvedSession();
+      const rebuiltSession = createResolvedSession();
+      sessionMocks.startP2PSession
+        .mockResolvedValueOnce(initialSession)
+        .mockResolvedValueOnce(rebuiltSession);
+
+      let restartHandler = null;
+      const signaling = createTestRoomSignaling({
+        createPeerSignaling: vi.fn(() => ({
+          ...createPairSignaling(),
+          sendIceRestartRequest: vi.fn(),
+          onIceRestartRequest: vi.fn((callback) => {
+            restartHandler = callback;
+            return () => {
+              if (restartHandler === callback) restartHandler = null;
+            };
+          }),
+        })),
+      });
+
+      const room = await joinP2PRoom({ signaling, peerId: 'a' });
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+      expect(room.pairs.get('b')).toBe(initialSession);
+
+      restartHandler?.({ requestId: 'req-1', rebuild: true });
+      await flushAsyncWork();
+
+      expect(initialSession.dispose).toHaveBeenCalledOnce();
+      expect(room.pairs.get('b')).toBe(rebuiltSession);
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(2);
+
+      // Replaying the same requestId is ignored.
+      restartHandler?.({ requestId: 'req-1', rebuild: true });
+      await flushAsyncWork();
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(2);
+
+      await room.dispose();
+    });
+
+    it('rebuilds the joiner session when an incoming offer comes from a new remote peer connection', async () => {
+      const initialSession = createResolvedSession();
+      const rebuiltSession = createResolvedSession();
+      const receivedOffers = [];
+      let rawOnOffer = null;
+
+      sessionMocks.joinP2PSession
+        .mockImplementationOnce(async ({ signaling }) => {
+          signaling.onOffer((offer) => receivedOffers.push(['first', offer]));
+          return initialSession;
+        })
+        .mockImplementationOnce(async ({ signaling }) => {
+          signaling.onOffer((offer) => receivedOffers.push(['second', offer]));
+          return rebuiltSession;
+        });
+
+      const signaling = createTestRoomSignaling({
+        createPeerSignaling: vi.fn(() => ({
+          ...createPairSignaling(),
+          onOffer: vi.fn((callback) => {
+            rawOnOffer = callback;
+            return () => {
+              if (rawOnOffer === callback) rawOnOffer = null;
+            };
+          }),
+        })),
+      });
+
+      const room = await joinP2PRoom({ signaling, peerId: 'b' });
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+
+      const offer1 = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 111111 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AA:AA\r\n',
+      };
+      const iceRestartOffer = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 111111 3 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AA:AA\r\n',
+      };
+      const rebuiltOffer = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 222222 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 BB:BB\r\n',
+      };
+
+      rawOnOffer(offer1);
+      rawOnOffer(iceRestartOffer);
+      expect(sessionMocks.joinP2PSession).toHaveBeenCalledTimes(1);
+      expect(receivedOffers).toEqual([
+        ['first', offer1],
+        ['first', iceRestartOffer],
+      ]);
+
+      rawOnOffer(rebuiltOffer);
+      await flushAsyncWork();
+
+      expect(initialSession.dispose).toHaveBeenCalledOnce();
+      expect(sessionMocks.joinP2PSession).toHaveBeenCalledTimes(2);
+      expect(room.pairs.get('a')).toBe(rebuiltSession);
+      expect(receivedOffers).toEqual([
+        ['first', offer1],
+        ['first', iceRestartOffer],
+        ['second', rebuiltOffer],
+      ]);
+
+      await room.dispose();
+    });
+
+    it('forwards post-startup non-fatal session errors without tearing down the pair', async () => {
+      const session = createResolvedSession();
+      sessionMocks.startP2PSession.mockResolvedValue(session);
+      const signaling = createTestRoomSignaling();
+      const errors = [];
+
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'a',
+        onError: (detail) => errors.push(detail),
+      });
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+
+      const dcError = Object.assign(new Error('dc timeout'), {
+        code: P2P_ERROR_CODES.DATA_CHANNEL_OPEN_TIMEOUT,
+      });
+      session.emit('error', { error: dcError, phase: 'datachannel' });
+
+      expect(errors).toEqual([
+        {
+          peerId: 'b',
+          memberId: 'b',
+          error: dcError,
+          phase: 'datachannel',
+        },
+      ]);
+      expect(room.pairs.get('b')).toBe(session);
+      expect(session.dispose).not.toHaveBeenCalled();
+
+      await room.dispose();
+    });
+
+    it('preserves admitted member capacity slots while a member is recovering', async () => {
+      vi.useFakeTimers();
+      const failedStartup = new Error('transient');
+      const recoveredSession = createResolvedSession();
+      sessionMocks.startP2PSession
+        .mockRejectedValueOnce(failedStartup)
+        .mockResolvedValueOnce(recoveredSession);
+
+      const signaling = createTestRoomSignaling();
+      const room = await watchP2PRoom({
+        signaling,
+        peerId: 'a',
+        memberCapacity: 2,
+        pairRecovery: { maxAttempts: 2, initialBackoffMs: 100 },
+      });
+      signaling.emitPeers(['a']);
+      await room.join();
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+      expect(room.getMemberState('b')).toBe('reconnecting');
+
+      // Newcomer 'c' arrives while 'b' is in recovery backoff; 'b' keeps its slot.
+      signaling.emitPeers(['a', 'c', 'b']);
+      await flushAsyncWork();
+      expect(room.getMemberState('c')).toBeNull();
+      expect(room.getMemberState('b')).toBe('reconnecting');
+
+      await vi.advanceTimersByTimeAsync(100);
+      await flushAsyncWork();
+      expect(room.pairs.get('b')).toBe(recoveredSession);
+      expect(room.pairs.has('c')).toBe(false);
+
+      await room.dispose();
+    });
+
+    it('validates pairRecovery options', () => {
+      const signaling = createTestRoomSignaling();
+      expect(
+        () => new P2PRoom({ signaling, peerId: 'a', pairRecovery: 'invalid' }),
+      ).toThrow(TypeError);
+      expect(
+        () =>
+          new P2PRoom({
+            signaling,
+            peerId: 'a',
+            pairRecovery: { maxAttempts: 0 },
+          }),
+      ).toThrow(TypeError);
+      expect(
+        () =>
+          new P2PRoom({
+            signaling,
+            peerId: 'a',
+            pairRecovery: { backoffFactor: 0.5 },
+          }),
+      ).toThrow(TypeError);
+    });
+
+    it('buffers synchronous offer replays and ignores retired offers without recursive rebuilds', async () => {
+      const session = createResolvedSession();
+      const receivedOffers = [];
+      const offer1 = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 111111 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AA:AA\r\n',
+      };
+      const offer2 = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 222222 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 BB:BB\r\n',
+      };
+      let rawOnOffer = null;
+
+      sessionMocks.joinP2PSession.mockImplementation(async ({ signaling }) => {
+        signaling.onOffer((offer) => receivedOffers.push(offer));
+        return session;
+      });
+
+      const signaling = createTestRoomSignaling({
+        createPeerSignaling: vi.fn(() => ({
+          ...createPairSignaling(),
+          onOffer: vi.fn((callback) => {
+            rawOnOffer = callback;
+            // Synchronous replay of an old offer followed by a newer offer.
+            callback(offer1);
+            callback(offer2);
+            return () => {
+              if (rawOnOffer === callback) rawOnOffer = null;
+            };
+          }),
+        })),
+      });
+
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'b',
+        pairRecovery: { maxAttempts: 1 },
+      });
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+
+      expect(signaling.createPeerSignaling).toHaveBeenCalledTimes(1);
+      expect(sessionMocks.joinP2PSession).toHaveBeenCalledTimes(1);
+      expect(receivedOffers).toEqual([offer2]);
+
+      // A late replay of the retired offer1 must be ignored.
+      rawOnOffer(offer1);
+      await flushAsyncWork();
+      expect(sessionMocks.joinP2PSession).toHaveBeenCalledTimes(1);
+
+      // A later ICE-restart offer from the retained peer connection still passes through.
+      const offer2Restart = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 222222 3 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 BB:BB\r\n',
+      };
+      rawOnOffer(offer2Restart);
+      expect(receivedOffers).toEqual([offer2, offer2Restart]);
+
+      await room.dispose();
+    });
+
+    it('does not retire the retained connection identity when replay contains two versions of the same PC offer', async () => {
+      const session = createResolvedSession();
+      const receivedOffers = [];
+      const offerV1 = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 333333 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 CC:CC\r\n',
+      };
+      const offerV2 = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 333333 3 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 CC:CC\r\n',
+      };
+      const offerV3 = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 333333 4 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 CC:CC\r\n',
+      };
+      let rawOnOffer = null;
+
+      sessionMocks.joinP2PSession.mockImplementation(async ({ signaling }) => {
+        signaling.onOffer((offer) => receivedOffers.push(offer));
+        return session;
+      });
+
+      const signaling = createTestRoomSignaling({
+        createPeerSignaling: vi.fn(() => ({
+          ...createPairSignaling(),
+          onOffer: vi.fn((callback) => {
+            rawOnOffer = callback;
+            callback(offerV1);
+            callback(offerV2);
+            return () => {
+              if (rawOnOffer === callback) rawOnOffer = null;
+            };
+          }),
+        })),
+      });
+
+      const room = await joinP2PRoom({ signaling, peerId: 'b' });
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+
+      rawOnOffer(offerV3);
+      expect(receivedOffers).toEqual([offerV2, offerV3]);
+
+      await room.dispose();
+    });
+
+    it('preserves a manual reconnectMember triggered synchronously from an error listener', async () => {
+      const startupError = new Error('initial startup failed');
+      const manualSession = createResolvedSession();
+      sessionMocks.startP2PSession
+        .mockRejectedValueOnce(startupError)
+        .mockResolvedValueOnce(manualSession);
+
+      const signaling = createTestRoomSignaling();
+      let manualReconnectPromise = null;
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'a',
+        pairRecovery: false,
+      });
+      room.on('error', ({ memberId }) => {
+        if (!manualReconnectPromise) {
+          manualReconnectPromise = room.reconnectMember(memberId);
+        }
+      });
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+      await expect(manualReconnectPromise).resolves.toBeUndefined();
+
+      expect(room.pairs.get('b')).toBe(manualSession);
+      expect(room.getMemberState('b')).toBe('connected');
+
+      await room.dispose();
+    });
+
+    it('emits dataChannelClose when pair teardown removes a registered data channel', async () => {
+      const session = createResolvedSession();
+      const channel = new EventTarget();
+      channel.readyState = 'open';
+      session.dataChannel = channel;
+      sessionMocks.startP2PSession.mockResolvedValueOnce(session);
+
+      const signaling = createTestRoomSignaling();
+      const closed = [];
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'a',
+        pairRecovery: false,
+        onDataChannelClose: (detail) => closed.push(detail),
+      });
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+      expect(room.dataChannels.get('b')).toBe(channel);
+
+      session.emit('disconnected', {
+        reason: 'failed',
+        iceRecoveryScheduled: false,
+      });
+
+      expect(room.dataChannels.has('b')).toBe(false);
+      expect(closed).toEqual([{ peerId: 'b', memberId: 'b', channel }]);
+
+      await room.dispose();
+    });
+
+    it('keeps a manual reconnectMember started synchronously from dataChannelClose during failure teardown', async () => {
+      const initialSession = createResolvedSession();
+      const rebuiltSession = createResolvedSession();
+      const channel = new EventTarget();
+      channel.readyState = 'open';
+      initialSession.dataChannel = channel;
+      sessionMocks.startP2PSession
+        .mockResolvedValueOnce(initialSession)
+        .mockResolvedValueOnce(rebuiltSession);
+
+      const signaling = createTestRoomSignaling();
+      const failedEvents = [];
+      let reconnectPromise = null;
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'a',
+        pairRecovery: false,
+        onPairReconnectFailed: (detail) => failedEvents.push(detail),
+        onDataChannelClose: ({ memberId }) => {
+          if (!reconnectPromise) {
+            reconnectPromise = room.reconnectMember(memberId);
+          }
+        },
+      });
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+
+      initialSession.emit('disconnected', {
+        reason: 'failed',
+        iceRecoveryScheduled: false,
+      });
+
+      await expect(reconnectPromise).resolves.toBeUndefined();
+      expect(room.pairs.get('b')).toBe(rebuiltSession);
+      expect(room.getMemberState('b')).toBe('connected');
+      expect(failedEvents).toEqual([]);
+
+      await room.dispose();
+    });
+
+    it('retains a replacement offer when onDataChannelClose synchronously calls reconnectMember', async () => {
+      const initialSession = createResolvedSession();
+      const rebuiltSession = createResolvedSession();
+      const channel = new EventTarget();
+      channel.readyState = 'open';
+      initialSession.dataChannel = channel;
+      const receivedOffers = [];
+      const sendIceRestartRequest = vi.fn();
+      let rawOnOffer = null;
+      let reconnectPromise = null;
+
+      sessionMocks.joinP2PSession
+        .mockImplementationOnce(async ({ signaling }) => {
+          signaling.onOffer((offer) => receivedOffers.push(['first', offer]));
+          return initialSession;
+        })
+        .mockImplementationOnce(async ({ signaling }) => {
+          signaling.onOffer((offer) => receivedOffers.push(['second', offer]));
+          return rebuiltSession;
+        });
+
+      const signaling = createTestRoomSignaling({
+        createPeerSignaling: vi.fn(() => ({
+          ...createPairSignaling(),
+          sendIceRestartRequest,
+          onIceRestartRequest: vi.fn(),
+          onOffer: vi.fn((callback) => {
+            rawOnOffer = callback;
+            return () => {
+              if (rawOnOffer === callback) rawOnOffer = null;
+            };
+          }),
+        })),
+      });
+
+      const room = await joinP2PRoom({
+        signaling,
+        peerId: 'b',
+        onDataChannelClose: ({ memberId }) => {
+          if (!reconnectPromise) {
+            reconnectPromise = room.reconnectMember(memberId);
+          }
+        },
+      });
+
+      signaling.emitPeers(['a', 'b']);
+      await flushAsyncWork();
+
+      const offer1 = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 111111 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AA:AA\r\n',
+      };
+      const offer2 = {
+        type: 'offer',
+        sdp: 'v=0\r\no=- 222222 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 BB:BB\r\n',
+      };
+
+      rawOnOffer(offer1);
+      rawOnOffer(offer2);
+      await expect(reconnectPromise).resolves.toBeUndefined();
+
+      expect(sessionMocks.joinP2PSession).toHaveBeenCalledTimes(2);
+      expect(room.pairs.get('a')).toBe(rebuiltSession);
+      expect(receivedOffers).toEqual([
+        ['first', offer1],
+        ['second', offer2],
+      ]);
+      expect(sendIceRestartRequest).not.toHaveBeenCalled();
+
+      await room.dispose();
+    });
+
+    it('handles sync and async pair signaling close errors without interrupting teardown of other members', async () => {
+      const sessionB = createResolvedSession();
+      const sessionC = createResolvedSession();
+      sessionMocks.startP2PSession
+        .mockResolvedValueOnce(sessionB)
+        .mockResolvedValueOnce(sessionC);
+
+      const closeB = vi.fn(() => {
+        throw new Error('sync close boom');
+      });
+      const closeC = vi.fn(() => Promise.reject(new Error('async close boom')));
+      const signaling = createTestRoomSignaling({
+        createPeerSignaling: vi.fn(({ remotePeerId }) => ({
+          ...createPairSignaling(),
+          close: remotePeerId === 'b' ? closeB : closeC,
+        })),
+      });
+
+      const room = await joinP2PRoom({ signaling, peerId: 'a' });
+      signaling.emitPeers(['a', 'b', 'c']);
+      await flushAsyncWork();
+
+      await expect(room.leave()).resolves.toBeUndefined();
+      await flushAsyncWork();
+
+      expect(closeB).toHaveBeenCalledTimes(1);
+      expect(closeC).toHaveBeenCalledTimes(1);
+      expect(sessionB.dispose).toHaveBeenCalledTimes(1);
+      expect(sessionC.dispose).toHaveBeenCalledTimes(1);
+      expect(room.pairs.size).toBe(0);
+
+      await room.dispose();
+    });
   });
 });
