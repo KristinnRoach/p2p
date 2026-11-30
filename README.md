@@ -289,10 +289,12 @@ before teardown, so check `connectionState` before calling into it. The room
 does not catch errors from your handler; handle rejections from async listeners
 yourself.
 
-Each connection is created once per member and is not replaced by ICE
-restarts. Senders for reserved local track slots stay the same for the
-connection's lifetime, and `setLocalTrack()` uses `replaceTrack()`, which keeps
-any parameters you set. You don't need to reapply them after a track switch.
+Each connection lives for a single pair session: in-place ICE restarts reuse
+it, while a pair rebuild or rejoin replaces it and emits a new
+`peerConnection` event so you can reapply sender parameters. Senders for
+reserved local track slots stay the same for that connection's lifetime, and
+`setLocalTrack()` uses `replaceTrack()`, which keeps any parameters you set.
+You don't need to reapply them after a track switch.
 
 ```js
 room.on('peerConnection', async ({ peerConnection }) => {
