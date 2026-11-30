@@ -876,32 +876,40 @@ export class P2PRoom extends EventTarget {
       !hasInitialOffer &&
       typeof pairSignaling.sendIceRestartRequest === 'function'
     ) {
-      let requestFailed = false;
-      const rebuildRequestFailed = Promise.resolve()
-        .then(() => {
-          if (!isCurrent()) return;
-          return pairSignaling.sendIceRestartRequest({
-            requestId: createRequestId(),
-            rebuild: true,
-          });
-        })
-        .then(
-          () => new Promise(() => {}),
+      const rebuildRequest = Promise.resolve().then(() => {
+        if (!isCurrent()) return;
+        return pairSignaling.sendIceRestartRequest({
+          requestId: createRequestId(),
+          rebuild: true,
+        });
+      });
+      const startingSession = sessionPromise;
+      // Whichever settles first decides the attempt. A session that finishes
+      // starting after the request failed belongs to a torn-down attempt and
+      // nothing else holds it, so dispose it here.
+      sessionPromise = new Promise((resolve, reject) => {
+        let settled = false;
+        startingSession.then(
+          (pair) => {
+            if (settled) {
+              pair.dispose();
+              return;
+            }
+            settled = true;
+            resolve(pair);
+          },
           (error) => {
-            requestFailed = true;
-            throw error;
+            if (settled) return;
+            settled = true;
+            reject(error);
           },
         );
-      // A session that finishes starting after the request failed belongs to
-      // a torn-down attempt; nothing else holds it, so dispose it here.
-      const startingSession = sessionPromise;
-      startingSession.then(
-        (pair) => {
-          if (requestFailed) pair.dispose();
-        },
-        () => {},
-      );
-      sessionPromise = Promise.race([startingSession, rebuildRequestFailed]);
+        rebuildRequest.catch((error) => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        });
+      });
     }
 
     return sessionPromise
@@ -1462,8 +1470,26 @@ export class P2PRoom extends EventTarget {
     memberId,
     { reason, initialOffer = null, requestRebuild = false },
   ) {
-    const previousState = this._memberStates.get(memberId);
-    const hadPendingRetry = this._pairRecovery.get(memberId)?.timer != null;
+    // Manual reconnects and remote rebuilds of a healthy pair start a fresh
+    // budget. Remote rebuilds during recovery replace the pending retry or use
+    // the next attempt, and after recovery gave up they get one final attempt,
+    // so two peers cannot keep resetting each other's budget.
+    const maxAttempts = this._pairRecoveryOptions?.maxAttempts ?? 1;
+    const previous = this._pairRecovery.get(memberId);
+    const gaveUp = this._memberStates.get(memberId) === 'failed';
+    const freshBudget = reason === 'manual' || (!previous?.active && !gaveUp);
+    let attempt;
+    if (freshBudget) {
+      attempt = 1;
+    } else if (previous?.active) {
+      if (previous.timer != null) attempt = previous.attempt;
+      else if (previous.attempt < maxAttempts) attempt = previous.attempt + 1;
+      else return null; // the last attempt is still in flight
+    } else {
+      if (previous?.finalRemoteAttemptUsed) return null;
+      attempt = maxAttempts;
+    }
+
     this._clearRecoveryTimer(memberId);
     const { token } = this._teardownMemberSession(memberId, {
       pendingInitialOffer: initialOffer ?? undefined,
@@ -1472,36 +1498,21 @@ export class P2PRoom extends EventTarget {
       reason === 'manual' ? Promise.reject(createAbortError()) : null;
     if (!this._isCurrentAttempt(memberId, token)) return superseded();
 
-    // Manual reconnects and remote rebuilds of a healthy pair start a fresh
-    // budget. Remote rebuilds during recovery replace the pending retry or
-    // count as the next one, and after recovery gave up they get one final
-    // attempt, so two peers cannot keep resetting each other's budget.
     const recovery = this._getRecoveryState(memberId);
-    const maxAttempts = this._pairRecoveryOptions?.maxAttempts ?? 1;
-    if (
-      reason === 'manual' ||
-      (!recovery.active && previousState !== 'failed')
-    ) {
-      recovery.attempt = 1;
+    if (freshBudget || !recovery.active) {
       recovery.reason = reason;
       recovery.episodeStartedAt = Date.now();
-    } else if (recovery.active) {
-      if (!hadPendingRetry) {
-        recovery.attempt = Math.min(recovery.attempt + 1, maxAttempts);
-      }
-    } else {
-      recovery.attempt = maxAttempts;
-      recovery.reason = reason;
-      recovery.episodeStartedAt = Date.now();
+      recovery.finalRemoteAttemptUsed = !freshBudget;
     }
     recovery.active = true;
+    recovery.attempt = attempt;
 
     this._setMemberState(memberId, 'reconnecting');
     if (!this._isCurrentAttempt(memberId, token)) return superseded();
     this._emit('pairReconnecting', {
       memberId,
       peerId: memberId,
-      attempt: recovery.attempt,
+      attempt,
       maxAttempts,
       reason: recovery.reason,
       nextDelayMs: 0,
@@ -1515,6 +1526,7 @@ export class P2PRoom extends EventTarget {
       propagateRejection: reason === 'manual',
     });
   }
+
 
 
   _markMemberConnected(memberId) {
@@ -1565,6 +1577,7 @@ export class P2PRoom extends EventTarget {
         reason: null,
         episodeStartedAt: 0,
         timer: null,
+        finalRemoteAttemptUsed: false,
       };
       this._pairRecovery.set(memberId, state);
     }

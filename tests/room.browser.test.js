@@ -2967,8 +2967,12 @@ describe('P2PRoom', () => {
 
     it('charges remote rebuild requests to the active recovery budget', async () => {
       vi.useFakeTimers();
+      const finalAttempt = createDeferred();
       sessionMocks.startP2PSession
         .mockResolvedValueOnce(createResolvedSession())
+        .mockRejectedValueOnce(new Error('start failed'))
+        .mockRejectedValueOnce(new Error('start failed'))
+        .mockImplementationOnce(() => finalAttempt.promise)
         .mockRejectedValue(new Error('start failed'));
 
       let restartHandler = null;
@@ -3004,9 +3008,29 @@ describe('P2PRoom', () => {
       expect(room.getMemberState('b')).toBe('failed');
       expect(onPairReconnectFailed).toHaveBeenCalledOnce();
 
-      const calls = sessionMocks.startP2PSession.mock.calls.length;
       await vi.advanceTimersByTimeAsync(20000);
-      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(calls);
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(3);
+
+      // After giving up, a remote request gets one final attempt.
+      restartHandler({ requestId: 'r3', rebuild: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(4);
+      expect(room.getMemberState('b')).toBe('reconnecting');
+
+      // Requests while that last attempt is in flight do not restart it.
+      restartHandler({ requestId: 'r4', rebuild: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(4);
+
+      finalAttempt.reject(new Error('start failed'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(room.getMemberState('b')).toBe('failed');
+
+      // The final attempt is used; further requests are ignored.
+      restartHandler({ requestId: 'r5', rebuild: true });
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(sessionMocks.startP2PSession).toHaveBeenCalledTimes(4);
+      expect(room.getMemberState('b')).toBe('failed');
 
       await room.dispose();
     });
