@@ -2922,47 +2922,50 @@ describe('P2PRoom', () => {
       expect(room.memberStates().size).toBe(0);
     });
 
-    it('settles reconnectMember if sending the rebuild request fails with startTimeoutMs: 0', async () => {
-      const pending = createDeferred();
-      sessionMocks.joinP2PSession
-        .mockResolvedValueOnce(createResolvedSession())
-        .mockImplementationOnce(() => pending.promise);
+    it.each([0, 8000])(
+      'settles reconnectMember if sending the rebuild request fails (startTimeoutMs: %i)',
+      async (startTimeoutMs) => {
+        const pending = createDeferred();
+        sessionMocks.joinP2PSession
+          .mockResolvedValueOnce(createResolvedSession())
+          .mockImplementationOnce(() => pending.promise);
 
-      const sendError = new Error('relay send failed');
-      const signaling = createTestRoomSignaling({
-        createPeerSignaling: vi.fn(() => ({
-          ...createPairSignaling(),
-          sendIceRestartRequest: vi.fn(() => Promise.reject(sendError)),
-          onIceRestartRequest: vi.fn(),
-        })),
-      });
+        const sendError = new Error('relay send failed');
+        const signaling = createTestRoomSignaling({
+          createPeerSignaling: vi.fn(() => ({
+            ...createPairSignaling(),
+            sendIceRestartRequest: vi.fn(() => Promise.reject(sendError)),
+            onIceRestartRequest: vi.fn(),
+          })),
+        });
 
-      const room = await joinP2PRoom({
-        signaling,
-        peerId: 'b',
-        startTimeoutMs: 0,
-        pairRecovery: false,
-      });
+        const room = await joinP2PRoom({
+          signaling,
+          peerId: 'b',
+          startTimeoutMs,
+          pairRecovery: false,
+        });
 
-      signaling.emitPeers(['a', 'b']);
-      await flushAsyncWork();
+        signaling.emitPeers(['a', 'b']);
+        await flushAsyncWork();
 
-      await expect(room.reconnectMember('a')).rejects.toThrow(
-        'relay send failed',
-      );
-      expect(room.getMemberState('a')).toBe('failed');
+        await expect(room.reconnectMember('a')).rejects.toThrow(
+          'relay send failed',
+        );
+        expect(room.getMemberState('a')).toBe('failed');
 
-      await room.dispose();
-    });
+        await room.dispose();
+      },
+    );
 
     it('rejects reconnectMember on a FAILED pair at registration unless ICE recovery is pending', async () => {
       const failedNoIce = createResolvedSession();
       failedNoIce.state = 'failed';
-      failedNoIce.peer = { _willScheduleIceRecovery: () => false };
+      failedNoIce._willScheduleIceRecovery = () => false;
 
       const failedWithIce = createResolvedSession();
       failedWithIce.state = 'failed';
-      failedWithIce.peer = { _willScheduleIceRecovery: () => true };
+      failedWithIce._willScheduleIceRecovery = () => true;
 
       sessionMocks.startP2PSession
         .mockResolvedValueOnce(createResolvedSession())

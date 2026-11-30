@@ -51,7 +51,8 @@ peer.on('iceReconnectFailed', ({ attempts, reason, error }) => {});
 The original initiator remains the only offerer. A joiner that detects failure
 uses the optional signaling extension documented in
 [signaling.md](./signaling.md) to request a restart. `failed` starts recovery
-immediately; `disconnected` waits for the configured grace period. Recovery reuses the existing `RTCPeerConnection`. On standalone `Peer` and
+immediately; `disconnected` waits for the configured grace period. Recovery
+reuses the existing `RTCPeerConnection`. On standalone `Peer` and
 `P2PSession` instances, exhaustion leaves teardown or redial to the consumer;
 inside `P2PRoom`, exhausted ICE recovery tears down the failed pair and falls
 back to bounded `pairRecovery` while the member stays in room presence. When an

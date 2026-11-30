@@ -157,6 +157,11 @@ class P2PSession extends EventTarget {
     return this.peer.setLocalTrack(slotId, track);
   }
 
+  /** @internal Whether the peer will run ICE recovery for its current failure. */
+  _willScheduleIceRecovery() {
+    return this.peer._willScheduleIceRecovery();
+  }
+
   dispose() {
     this._disposed = true;
     this._dcWatchCleanup?.();
@@ -258,24 +263,12 @@ class P2PSession extends EventTarget {
 
   _hasMedia() {
     if (this._hasLocalMedia || this._remoteStream) return true;
+    // Every negotiated transceiver (incl. receive-only) exposes a receiver.
     const pc = this.peer.pc;
-    if (
+    return (
       typeof pc?.getReceivers === 'function' &&
       pc.getReceivers().some((receiver) => Boolean(receiver?.track))
-    ) {
-      return true;
-    }
-    if (
-      typeof pc?.getTransceivers === 'function' &&
-      pc
-        .getTransceivers()
-        .some((transceiver) =>
-          Boolean(transceiver?.receiver?.track || transceiver?.sender?.track),
-        )
-    ) {
-      return true;
-    }
-    return false;
+    );
   }
 
   _observeDataChannelOpen({
