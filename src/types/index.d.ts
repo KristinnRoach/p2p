@@ -23,11 +23,13 @@ export interface RtcSignalingSource extends IceTransport {
   onIceRestartRequest?(
     callback: (request: { requestId: string; rebuild?: boolean }) => void,
   ): void | (() => void);
+  /** Release transport resources; called when the pair signaling closes. */
+  close?(): void | Promise<void>;
 }
 
 /** Normalized pair signaling returned by {@link createPairSignaling} — close always provided. */
 export interface RtcPairSignaling extends RtcSignalingSource {
-  close(): void;
+  close(): void | Promise<void>;
 }
 
 export type PeerState =

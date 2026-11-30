@@ -876,6 +876,7 @@ export class P2PRoom extends EventTarget {
       !hasInitialOffer &&
       typeof pairSignaling.sendIceRestartRequest === 'function'
     ) {
+      let requestFailed = false;
       const rebuildRequestFailed = Promise.resolve()
         .then(() => {
           if (!isCurrent()) return;
@@ -884,9 +885,23 @@ export class P2PRoom extends EventTarget {
             rebuild: true,
           });
         })
-        .then(() => new Promise(() => {}));
-      sessionPromise.catch(() => {});
-      sessionPromise = Promise.race([sessionPromise, rebuildRequestFailed]);
+        .then(
+          () => new Promise(() => {}),
+          (error) => {
+            requestFailed = true;
+            throw error;
+          },
+        );
+      // A session that finishes starting after the request failed belongs to
+      // a torn-down attempt; nothing else holds it, so dispose it here.
+      const startingSession = sessionPromise;
+      startingSession.then(
+        (pair) => {
+          if (requestFailed) pair.dispose();
+        },
+        () => {},
+      );
+      sessionPromise = Promise.race([startingSession, rebuildRequestFailed]);
     }
 
     return sessionPromise
@@ -962,7 +977,9 @@ export class P2PRoom extends EventTarget {
   }
 
   _isCurrentAttempt(memberId, token) {
-    return this._state === 'active' && this._memberTokens.get(memberId) === token;
+    return (
+      this._state === 'active' && this._memberTokens.get(memberId) === token
+    );
   }
 
   _ensureMemberTransport(remoteMemberId, role) {
@@ -1099,13 +1116,13 @@ export class P2PRoom extends EventTarget {
     if (offerId && transport.retiredOfferIds.has(offerId)) {
       return;
     }
+    // Ignore exact replays of an offer that already failed on this joiner;
+    // ICE restarts (new SDP version/ufrag) and new remote PCs still apply.
+    if (offer.sdp && transport.failedOfferSdps.has(offer.sdp)) {
+      return;
+    }
 
     if (!transport.activeOfferCallback) {
-      // Ignore exact replays of an offer that already failed on this joiner;
-      // ICE restarts (new SDP version/ufrag) and new remote PCs still rebuild.
-      if (offer.sdp && transport.failedOfferSdps.has(offer.sdp)) {
-        return;
-      }
       this._handleRemoteReplaced(remoteMemberId, offer);
       return;
     }
@@ -1365,9 +1382,7 @@ export class P2PRoom extends EventTarget {
       recovery.active = false;
       this._clearRecoveryTimer(memberId);
       this._setMemberState(memberId, 'failed');
-      if (
-        this._isCurrentAttempt(memberId, token)
-      ) {
+      if (this._isCurrentAttempt(memberId, token)) {
         this._emit('pairReconnectFailed', detail);
       }
       return;
@@ -1381,9 +1396,7 @@ export class P2PRoom extends EventTarget {
     recovery.attempt = attempt;
     const episodeReason = recovery.reason ?? reason;
     this._setMemberState(memberId, 'reconnecting');
-    if (
-      !this._isCurrentAttempt(memberId, token)
-    ) {
+    if (!this._isCurrentAttempt(memberId, token)) {
       return;
     }
     this._emit('pairReconnecting', {
@@ -1394,9 +1407,7 @@ export class P2PRoom extends EventTarget {
       reason: episodeReason,
       nextDelayMs,
     });
-    if (
-      !this._isCurrentAttempt(memberId, token)
-    ) {
+    if (!this._isCurrentAttempt(memberId, token)) {
       return;
     }
 
@@ -1451,42 +1462,51 @@ export class P2PRoom extends EventTarget {
     memberId,
     { reason, initialOffer = null, requestRebuild = false },
   ) {
+    const previousState = this._memberStates.get(memberId);
+    const hadPendingRetry = this._pairRecovery.get(memberId)?.timer != null;
     this._clearRecoveryTimer(memberId);
     const { token } = this._teardownMemberSession(memberId, {
       pendingInitialOffer: initialOffer ?? undefined,
     });
-    if (
-      !this._isCurrentAttempt(memberId, token)
-    ) {
-      return reason === 'manual' ? Promise.reject(createAbortError()) : null;
-    }
+    const superseded = () =>
+      reason === 'manual' ? Promise.reject(createAbortError()) : null;
+    if (!this._isCurrentAttempt(memberId, token)) return superseded();
 
+    // Manual reconnects and remote rebuilds of a healthy pair start a fresh
+    // budget. Remote rebuilds during recovery replace the pending retry or
+    // count as the next one, and after recovery gave up they get one final
+    // attempt, so two peers cannot keep resetting each other's budget.
     const recovery = this._getRecoveryState(memberId);
     const maxAttempts = this._pairRecoveryOptions?.maxAttempts ?? 1;
+    if (
+      reason === 'manual' ||
+      (!recovery.active && previousState !== 'failed')
+    ) {
+      recovery.attempt = 1;
+      recovery.reason = reason;
+      recovery.episodeStartedAt = Date.now();
+    } else if (recovery.active) {
+      if (!hadPendingRetry) {
+        recovery.attempt = Math.min(recovery.attempt + 1, maxAttempts);
+      }
+    } else {
+      recovery.attempt = maxAttempts;
+      recovery.reason = reason;
+      recovery.episodeStartedAt = Date.now();
+    }
     recovery.active = true;
-    recovery.attempt = 1;
-    recovery.reason = reason;
-    recovery.episodeStartedAt = Date.now();
 
     this._setMemberState(memberId, 'reconnecting');
-    if (
-      !this._isCurrentAttempt(memberId, token)
-    ) {
-      return reason === 'manual' ? Promise.reject(createAbortError()) : null;
-    }
+    if (!this._isCurrentAttempt(memberId, token)) return superseded();
     this._emit('pairReconnecting', {
       memberId,
       peerId: memberId,
-      attempt: 1,
+      attempt: recovery.attempt,
       maxAttempts,
-      reason,
+      reason: recovery.reason,
       nextDelayMs: 0,
     });
-    if (
-      !this._isCurrentAttempt(memberId, token)
-    ) {
-      return reason === 'manual' ? Promise.reject(createAbortError()) : null;
-    }
+    if (!this._isCurrentAttempt(memberId, token)) return superseded();
 
     return this._connectMember(memberId, {
       force: true,
@@ -1495,6 +1515,7 @@ export class P2PRoom extends EventTarget {
       propagateRejection: reason === 'manual',
     });
   }
+
 
   _markMemberConnected(memberId) {
     const token = this._memberTokens.get(memberId);
@@ -1855,7 +1876,9 @@ export class P2PRoom extends EventTarget {
 
     this._closeDataChannel(memberId);
     this.dataChannels.set(memberId, channel);
-    this._emit('dataChannel', { peerId: memberId, memberId, channel });
+    // A listener may replace this channel (e.g. via reconnectMember); handlers
+    // of a replaced channel must not touch the new entry.
+    const isCurrent = () => this.dataChannels.get(memberId) === channel;
 
     const onOpen = () =>
       this._emit('dataChannelOpen', { peerId: memberId, memberId, channel });
@@ -1868,6 +1891,7 @@ export class P2PRoom extends EventTarget {
       });
     };
     const onClose = () => {
+      if (!isCurrent()) return;
       this._closeDataChannel(memberId);
       this._emit('dataChannelClose', { peerId: memberId, memberId, channel });
     };
@@ -1882,8 +1906,10 @@ export class P2PRoom extends EventTarget {
       channel.removeEventListener('close', onClose);
     });
 
-    if (channel.readyState === 'open') onOpen();
+    this._emit('dataChannel', { peerId: memberId, memberId, channel });
+    if (isCurrent() && channel.readyState === 'open') onOpen();
   }
+
 
   _closeDataChannel(memberId) {
     const channel = this.dataChannels.get(memberId) ?? null;
