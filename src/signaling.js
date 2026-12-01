@@ -56,10 +56,11 @@ const RELAY_ENVELOPE_KINDS = {
  *
  * The returned channel preserves the existing signaling contract while adding
  * predictable unsubscribe behavior and a `close()` method that releases every
- * active listener registered through the wrapper.
+ * active listener registered through the wrapper, then calls the source's
+ * optional `close()`.
  *
  * @param {RtcSignalingSource} source
- * @returns {RtcSignalingSource & { close: () => void }}
+ * @returns {RtcSignalingSource & { close: () => void|Promise<void> }}
  */
 export function createPairSignaling(source) {
   assertSignalingSource(source);
@@ -109,24 +110,15 @@ export function createPairSignaling(source) {
     close() {
       if (closed) return;
       closed = true;
-      let firstError;
-      let hasError = false;
+      const { capture, finish } = createCleanupCollector();
 
-      for (const unsubscribe of [...subscriptions]) {
-        try {
-          unsubscribe();
-        } catch (error) {
-          if (!hasError) {
-            firstError = error;
-            hasError = true;
-          }
-        }
-      }
-
+      for (const unsubscribe of [...subscriptions]) capture(unsubscribe);
       subscriptions.clear();
-      if (hasError) {
-        throw firstError;
-      }
+      // Release the source's own resources, e.g. createRelayPeerSignaling's
+      // message subscription.
+      if (typeof source.close === 'function') capture(() => source.close());
+
+      return finish();
     },
   };
   if (

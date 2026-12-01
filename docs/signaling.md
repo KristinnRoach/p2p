@@ -233,6 +233,9 @@ function relayTo(peerId, envelope) {
 - Throws immediately if required methods are missing
 - Callbacks stop firing after `close()`
 - `close()` calls all active unsubscribe functions
+- For pair signaling, `close()` then calls the source's optional `close()`
+  (for example, `createRelayPeerSignaling` uses it to drop its message
+  subscription) and may return a promise when that cleanup is async
 - For room signaling, `close()` also calls an optional provider
   `cleanupSignaling()` hook and may return a promise when provider cleanup is
   async
