@@ -298,9 +298,9 @@ export function createRoomSignaling(source) {
     }
 
     let active = true;
-    const guardedCallback = (peerIds) => {
+    const guardedCallback = (snapshot) => {
       if (!active || closed) return;
-      callback(peerIds);
+      callback(snapshot);
     };
 
     const rawUnsubscribe = source.onPeers(guardedCallback);
