@@ -33,7 +33,7 @@ Terms marked *(#47)* come from the open pair-recovery PR and are not on `main` y
 
 - **Room signaling**: The adapter a room uses for presence (`join`, `leave`, `onPeers`) and to create pair signaling for each remote member (`P2PRoomSignaling`).
 - **Pair signaling**: The 1:1 channel for one session's offer, answer, and ICE candidates (`RtcSignalingSource` / `RtcPairSignaling`).
-  - *Avoid*: "peer signaling" (`createPeerSignaling`, `createRelayPeerSignaling` return pair signaling).
+  - *Avoid*: "peer signaling" (`createRelayPeerSignaling` returns pair signaling). Exception: the adapter method `createPeerSignaling` keeps its name, since `createPairSignaling` is already the top-level helper that normalizes a pair signaling source.
 - **ICE restart request**: An optional pair-signaling message a joiner sends to ask the initiator for a restart offer.
 
 ## Recovery
