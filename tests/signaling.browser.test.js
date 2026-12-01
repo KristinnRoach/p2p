@@ -467,6 +467,39 @@ describe('createRoomSignaling', () => {
     })).toThrow(/after close/);
   });
 
+  it('closes room pair sources so relay pair signaling drops its message subscription', () => {
+    const messageListeners = new Set();
+    const source = createRoomSource({
+      createPeerSignaling: vi.fn(({ remotePeerId }) =>
+        createRelayPeerSignaling({
+          remotePeerId,
+          send: vi.fn(),
+          onMessage: (callback) => {
+            messageListeners.add(callback);
+            return () => messageListeners.delete(callback);
+          },
+        }),
+      ),
+    });
+    const signaling = createRoomSignaling(source);
+    const pair = signaling.createPeerSignaling({
+      localPeerId: 'peer-a',
+      remotePeerId: 'peer-b',
+    });
+    signaling.createPeerSignaling({
+      localPeerId: 'peer-a',
+      remotePeerId: 'peer-c',
+    });
+    expect(messageListeners.size).toBe(2);
+
+    pair.close();
+    pair.close();
+    expect(messageListeners.size).toBe(1);
+
+    signaling.close();
+    expect(messageListeners.size).toBe(0);
+  });
+
   it('calls optional room source cleanupSignaling and returns async cleanup failures', async () => {
     const error = new Error('room close failed');
     const source = createRoomSource({

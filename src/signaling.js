@@ -238,6 +238,8 @@ export function createRelayPeerSignaling(options) {
  * Room signaling owns provider-specific presence and pair signaling. The
  * returned wrapper guards callbacks, normalizes unsubscribe behavior, wraps
  * pair signaling with createPairSignaling(), and closes active listeners.
+ * Closing a pair also calls its source's optional `close()`, since the room
+ * created that source and holds the only reference to it.
  *
  * Cleanup policy is intentionally provider-owned: implementations decide
  * whether live peer lists are maintained through explicit leave(), heartbeat,
@@ -268,7 +270,7 @@ export function createRelayPeerSignaling(options) {
  *   createPeerSignaling: (options: {
  *     localPeerId: string,
  *     remotePeerId: string,
- *   }) => RtcSignalingSource & { close: () => void },
+ *   }) => RtcSignalingSource & { close: () => void|Promise<void> },
  *   close: () => void|Promise<void>,
  * }}
  */
@@ -363,15 +365,26 @@ export function createRoomSignaling(source) {
       assertOpen('createPeerSignaling');
       const pairSource = source.createPeerSignaling(options);
       const pairSignaling = createPairSignaling(pairSource);
-      pairSignalings.add(pairSignaling);
-      const close = pairSignaling.close;
-      return {
+      const closeListeners = pairSignaling.close;
+      let pairClosed = false;
+      const roomPairSignaling = {
         ...pairSignaling,
         close() {
-          pairSignalings.delete(pairSignaling);
-          return close();
+          if (pairClosed) return;
+          pairClosed = true;
+          pairSignalings.delete(roomPairSignaling);
+          const { capture, finish } = createCleanupCollector();
+          capture(closeListeners);
+          // The room created this pair source and is its only holder, so it
+          // also releases it (e.g. createRelayPeerSignaling's subscription).
+          if (typeof pairSource.close === 'function') {
+            capture(() => pairSource.close());
+          }
+          return finish();
         },
       };
+      pairSignalings.add(roomPairSignaling);
+      return roomPairSignaling;
     },
     close() {
       if (closed) return;

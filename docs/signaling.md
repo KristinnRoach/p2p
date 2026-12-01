@@ -236,6 +236,9 @@ function relayTo(peerId, envelope) {
 - For room signaling, `close()` also calls an optional provider
   `cleanupSignaling()` hook and may return a promise when provider cleanup is
   async
+- Closing a pair created by room signaling's `createPeerSignaling()` also calls
+  that pair source's optional `close()` (for example, to drop a
+  `createRelayPeerSignaling` message subscription)
 
 ```js
 import { createPairSignaling, createRoomSignaling } from '@kidlib/p2p';
