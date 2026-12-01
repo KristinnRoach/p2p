@@ -292,10 +292,6 @@ export interface P2PRoomStateChangeDetail {
   previous: P2PRoomState;
 }
 
-export interface PeerStreamDetail extends RemoteStreamDetail {
-  peerId: string;
-}
-
 export interface MemberStreamDetail extends RemoteStreamDetail {
   memberId: string;
 }
@@ -303,13 +299,6 @@ export interface MemberStreamDetail extends RemoteStreamDetail {
 export interface RemoteMemberStream {
   memberId: string;
   stream: MediaStream;
-}
-
-export interface PeerLeftDetail {
-  peerId: string;
-  memberId?: string;
-  stream: MediaStream | null;
-  reason: P2PRoomDepartureReason;
 }
 
 export interface MemberLeftDetail {
@@ -320,12 +309,6 @@ export interface MemberLeftDetail {
 
 export interface MemberStreamRemovedDetail {
   memberId: string;
-  stream: MediaStream;
-}
-
-export interface PeerStreamRemovedDetail {
-  peerId: string;
-  memberId?: string;
   stream: MediaStream;
 }
 
@@ -376,10 +359,6 @@ export interface RoomFullDetail {
   members: string[];
   memberCount: number;
   memberCapacity: number;
-  /** @deprecated Use members. */
-  peerIds: string[];
-  /** @deprecated Use memberCapacity. */
-  maxPeers: number;
 }
 
 export interface MembersChangedDetail {
@@ -414,16 +393,6 @@ export interface P2PRoomEvents {
   /** Local peer is the only remaining member (fires when the last remote member leaves). */
   alone: AloneDetail;
   statechange: P2PRoomStateChangeDetail;
-  /** @deprecated Use memberJoined. */
-  peerJoined: { peerId: string; memberId?: string };
-  /** @deprecated Use memberLeft. */
-  peerLeft: PeerLeftDetail;
-  /** @deprecated Use memberStream. */
-  peerStream: PeerStreamDetail;
-  /** @deprecated Use memberStreamRemoved. */
-  peerStreamRemoved: PeerStreamRemovedDetail;
-  /** @deprecated Use memberTrack. */
-  peerTrack: PeerStreamDetail;
   localStream: LocalStreamDetail;
   full: RoomFullDetail;
   dataChannel: RoomDataChannelDetail;
@@ -460,8 +429,6 @@ export interface P2PRoomOptions {
   presenceData?: P2PRoomPresenceData;
   /** Dispose the room automatically when the last remote member leaves. Default false. */
   autoDisposeWhenAlone?: boolean;
-  /** @deprecated Use memberCapacity. */
-  maxPeers?: number;
   rtcConfig?: RTCConfiguration;
   iceRecovery?: IceRecoveryConfig;
   iceServersProvider?: IceServersProvider;
@@ -489,14 +456,6 @@ export interface P2PRoomOptions {
     detail: P2PRoomStateChangeDetail,
     event: CustomEvent,
   ) => void;
-  /** @deprecated Use onMemberStream. */
-  onPeerStream?: (detail: PeerStreamDetail, event: CustomEvent) => void;
-  /** @deprecated Use onMemberTrack. */
-  onPeerTrack?: (detail: PeerStreamDetail, event: CustomEvent) => void;
-  /** @deprecated Use onMemberJoined. */
-  onPeerJoined?: (detail: { peerId: string }, event: CustomEvent) => void;
-  /** @deprecated Use onMemberLeft. */
-  onPeerLeft?: (detail: PeerLeftDetail, event: CustomEvent) => void;
   onLocalStream?: (detail: LocalStreamDetail, event: CustomEvent) => void;
   onFull?: (detail: RoomFullDetail, event: CustomEvent) => void;
   onDataChannel?: (detail: RoomDataChannelDetail, event: CustomEvent) => void;
@@ -540,8 +499,6 @@ export declare class P2PRoom extends EventTarget {
   readonly memberPresence: P2PRoomPresenceMember[];
   readonly memberCount: number;
   readonly memberCapacity: number;
-  /** @deprecated Use memberCapacity. */
-  readonly maxPeers: number;
   readonly isFull: boolean;
   readonly state: P2PRoomState;
   readonly localStream: MediaStream | null;

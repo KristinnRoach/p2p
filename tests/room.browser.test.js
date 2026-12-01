@@ -953,7 +953,7 @@ describe('P2PRoom', () => {
     await room.dispose();
   });
 
-  it('emits memberStreamRemoved (and peerStreamRemoved) when a member with a stream leaves', async () => {
+  it('emits memberStreamRemoved when a member with a stream leaves', async () => {
     const stream = createFakeStream();
     sessionMocks.startP2PSession.mockImplementation(({ onRemoteStream }) => {
       onRemoteStream({ stream });
@@ -961,13 +961,11 @@ describe('P2PRoom', () => {
     });
     const signaling = createTestRoomSignaling();
     const removed = [];
-    const peerRemoved = [];
     const room = await watchP2PRoom({
       signaling,
       peerId: 'a',
       onMemberStreamRemoved: (detail) => removed.push(detail),
     });
-    room.on('peerStreamRemoved', (detail) => peerRemoved.push(detail));
 
     signaling.emitPeers(['b']);
     await room.join();
@@ -977,7 +975,6 @@ describe('P2PRoom', () => {
     await flushAsyncWork();
 
     expect(removed).toEqual([{ memberId: 'b', stream }]);
-    expect(peerRemoved).toEqual([{ peerId: 'b', memberId: 'b', stream }]);
 
     await room.dispose();
   });
@@ -1111,14 +1108,12 @@ describe('P2PRoom', () => {
     sessionMocks.startP2PSession.mockResolvedValue(createResolvedSession());
     const signaling = createTestRoomSignaling();
     const memberLeft = [];
-    const peerLeft = [];
     const logs = [];
     setLogger((...args) => logs.push(args));
     const room = await watchP2PRoom({
       signaling,
       peerId: 'a',
       onMemberLeft: (detail) => memberLeft.push(detail),
-      onPeerLeft: (detail) => peerLeft.push(detail),
     });
 
     signaling.emitPeers(['b', 'c']);
@@ -1134,10 +1129,6 @@ describe('P2PRoom', () => {
     expect(memberLeft).toEqual([
       { memberId: 'b', stream: null, reason: 'left' },
       { memberId: 'c', stream: null, reason: 'dropped' },
-    ]);
-    expect(peerLeft).toEqual([
-      { peerId: 'b', memberId: 'b', stream: null, reason: 'left' },
-      { peerId: 'c', memberId: 'c', stream: null, reason: 'dropped' },
     ]);
     expect(logs).toEqual([
       ['[Room] Member "b" left (left)'],
@@ -1719,8 +1710,6 @@ describe('P2PRoom', () => {
         members: ['a', 'b'],
         memberCount: 2,
         memberCapacity: 2,
-        peerIds: ['a', 'b'],
-        maxPeers: 2,
       },
     ]);
 
@@ -1731,15 +1720,11 @@ describe('P2PRoom', () => {
         members: ['a', 'b'],
         memberCount: 2,
         memberCapacity: 2,
-        peerIds: ['a', 'b'],
-        maxPeers: 2,
       },
       {
         members: ['a', 'b'],
         memberCount: 2,
         memberCapacity: 2,
-        peerIds: ['a', 'b'],
-        maxPeers: 2,
       },
     ]);
     expect(signaling.join).not.toHaveBeenCalled();
@@ -1812,8 +1797,6 @@ describe('P2PRoom', () => {
         members: ['a', 'b'],
         memberCount: 2,
         memberCapacity: 2,
-        peerIds: ['a', 'b'],
-        maxPeers: 2,
       },
     ]);
 
@@ -1827,15 +1810,11 @@ describe('P2PRoom', () => {
         members: ['a', 'b'],
         memberCount: 2,
         memberCapacity: 2,
-        peerIds: ['a', 'b'],
-        maxPeers: 2,
       },
       {
         members: ['a', 'b'],
         memberCount: 2,
         memberCapacity: 2,
-        peerIds: ['a', 'b'],
-        maxPeers: 2,
       },
     ]);
 
@@ -1951,17 +1930,17 @@ describe('P2PRoom', () => {
     expect(signaling.leave).toHaveBeenCalledTimes(2);
   });
 
-  it('reports startup failures without emitting peerLeft', async () => {
+  it('reports startup failures without emitting memberLeft', async () => {
     const startupError = new Error('startup failed');
     sessionMocks.startP2PSession.mockRejectedValue(startupError);
     const signaling = createTestRoomSignaling();
     const errors = [];
-    const peerLeft = [];
+    const memberLeft = [];
 
     const room = new P2PRoom({
       signaling,
       peerId: 'a',
-      onPeerLeft: (detail) => peerLeft.push(detail),
+      onMemberLeft: (detail) => memberLeft.push(detail),
     });
     room.on('error', (detail) => errors.push(detail));
 
@@ -1973,7 +1952,7 @@ describe('P2PRoom', () => {
     expect(errors).toEqual([
       { peerId: 'b', memberId: 'b', error: startupError },
     ]);
-    expect(peerLeft).toHaveLength(0);
+    expect(memberLeft).toHaveLength(0);
 
     await room.dispose();
   });

@@ -98,7 +98,7 @@ when available.
 When a member explicitly leaves, include
 `{ memberId, reason: 'left' }` in `departed` on the same snapshot where that
 member first disappears. Missing departure metadata is intentionally treated as
-`dropped`. The room exposes this on `memberLeft` and `peerLeft`. If a transition
+`dropped`. The room exposes this on `memberLeft`. If a transition
 makes the room alone, `alone.reason` is `left` only when every member removed in
 that transition was explicit; otherwise it is `dropped`.
 

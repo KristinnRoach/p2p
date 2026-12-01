@@ -95,7 +95,7 @@ export class P2PRoom extends EventTarget {
       startTimeoutMs = 8000,
       connectedTimeoutMs = 0,
       dataChannelOpenTimeoutMs = dataChannel ? 10000 : 0,
-      memberCapacity = options.maxPeers ?? Infinity,
+      memberCapacity = Infinity,
       presenceData = undefined,
       autoJoin = true,
       autoDisposeWhenAlone = false,
@@ -108,10 +108,6 @@ export class P2PRoom extends EventTarget {
       onAlone = null,
       onMembersChanged = null,
       onStateChange = null,
-      onPeerStream = null,
-      onPeerTrack = null,
-      onPeerJoined = null,
-      onPeerLeft = null,
       onFull = null,
       onLocalStream = null,
       onDataChannel = null,
@@ -195,13 +191,12 @@ export class P2PRoom extends EventTarget {
     this.connectedTimeoutMs = connectedTimeoutMs;
     this.dataChannelOpenTimeoutMs = dataChannelOpenTimeoutMs;
     this.memberCapacity = memberCapacity;
-    this.maxPeers = memberCapacity;
     this._presenceData = presenceData;
     this.autoJoin = autoJoin;
     this.autoDisposeWhenAlone = autoDisposeWhenAlone;
     this.signal = signal;
 
-    /** @type {Map<string, import('./session.js').P2PSession>} one entry per connected remote peer */
+    /** @type {Map<string, import('./session.js').P2PSession>} one entry per connected remote member */
     this.pairs = new Map();
     this.remoteStreams = new Map();
     this._remoteMemberStreamEntries = new Map();
@@ -228,8 +223,7 @@ export class P2PRoom extends EventTarget {
 
     // Map each on<Event> option to its event name. Iterated below to register
     // handlers; add new events here rather than as another `if` branch.
-    // Note: onStateChange maps to the lowercase 'statechange' event, and the
-    // peer* names are deprecated aliases retained for backwards compatibility.
+    // Note: onStateChange maps to the lowercase 'statechange' event.
     const handlers = [
       ['memberStream', onMemberStream],
       ['memberTrack', onMemberTrack],
@@ -239,10 +233,6 @@ export class P2PRoom extends EventTarget {
       ['alone', onAlone],
       ['membersChanged', onMembersChanged],
       ['statechange', onStateChange],
-      ['peerStream', onPeerStream],
-      ['peerTrack', onPeerTrack],
-      ['peerJoined', onPeerJoined],
-      ['peerLeft', onPeerLeft],
       ['full', onFull],
       ['localStream', onLocalStream],
       ['dataChannel', onDataChannel],
@@ -1117,23 +1107,19 @@ export class P2PRoom extends EventTarget {
 
   _emitMemberJoined(memberId) {
     this._emit('memberJoined', { memberId });
-    this._emit('peerJoined', { peerId: memberId, memberId });
   }
 
   _emitMemberLeft(memberId, stream, reason) {
     log(`[Room] Member "${memberId}" left (${reason})`);
     this._emit('memberLeft', { memberId, stream, reason });
-    this._emit('peerLeft', { peerId: memberId, memberId, stream, reason });
   }
 
   _emitMemberStream(detail) {
     this._emit('memberStream', detail);
-    this._emit('peerStream', { ...detail, peerId: detail.memberId });
   }
 
   _emitMemberStreamRemoved(memberId, stream) {
     this._emit('memberStreamRemoved', { memberId, stream });
-    this._emit('peerStreamRemoved', { peerId: memberId, memberId, stream });
   }
 
   _emitAlone(reason) {
@@ -1146,7 +1132,6 @@ export class P2PRoom extends EventTarget {
 
   _emitMemberTrack(detail) {
     this._emit('memberTrack', detail);
-    this._emit('peerTrack', { ...detail, peerId: detail.memberId });
   }
 
   _emitFull(memberIds = this._memberIds) {
@@ -1154,8 +1139,6 @@ export class P2PRoom extends EventTarget {
       members: [...memberIds],
       memberCount: memberIds.length,
       memberCapacity: this.memberCapacity,
-      peerIds: [...memberIds],
-      maxPeers: this.memberCapacity,
     });
   }
 
