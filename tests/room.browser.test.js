@@ -731,6 +731,38 @@ describe('P2PRoom', () => {
     await room.dispose();
   });
 
+  it('logs async pair signaling close failures instead of leaving them unhandled', async () => {
+    const logger = vi.fn();
+    setLogger(logger);
+    const closeError = new Error('pair source close failed');
+    sessionMocks.startP2PSession.mockImplementation(() =>
+      Promise.resolve(createResolvedSession()),
+    );
+    const signaling = createTestRoomSignaling({
+      createPeerSignaling: vi.fn(() => ({
+        ...createPairSignaling(),
+        close: vi.fn(() => Promise.reject(closeError)),
+      })),
+    });
+    const room = await watchP2PRoom({ signaling, peerId: 'a' });
+
+    signaling.emitPeers(['b']);
+    await room.join();
+    await flushAsyncWork();
+    expect(room.pairs.has('b')).toBe(true);
+
+    signaling.emitPeers([]);
+    await flushAsyncWork();
+    await flushAsyncWork();
+    expect(room.pairs.has('b')).toBe(false);
+    expect(logger).toHaveBeenCalledWith(
+      '[Room] pair signaling close failed:',
+      closeError,
+    );
+
+    await room.dispose();
+  });
+
   it('does not let an aborted connect attempt tear down its replacement', async () => {
     const attempts = [];
     sessionMocks.startP2PSession.mockImplementation((options) => {

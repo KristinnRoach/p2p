@@ -9,6 +9,20 @@ import {
   normalizeLocalTrackSlots,
 } from './local-track-slots.js';
 
+/**
+ * Closes a pair signaling without letting a sync throw or async rejection from
+ * its source's `close()` escape a teardown path.
+ */
+function closePairSignaling(pairSignaling) {
+  try {
+    Promise.resolve(pairSignaling?.close?.()).catch((error) =>
+      log('[Room] pair signaling close failed:', error),
+    );
+  } catch (error) {
+    log('[Room] pair signaling close threw:', error);
+  }
+}
+
 const PRESENCE_HEARTBEAT_MS = 5000;
 
 /**
@@ -769,7 +783,7 @@ export class P2PRoom extends EventTarget {
       .then(async (pair) => {
         if (this._state !== 'active' || controller.signal.aborted) {
           pair.dispose();
-          pairSignaling.close?.();
+          closePairSignaling(pairSignaling);
           return;
         }
         try {
@@ -801,14 +815,14 @@ export class P2PRoom extends EventTarget {
           }
         } catch (error) {
           pair.dispose();
-          pairSignaling.close?.();
+          closePairSignaling(pairSignaling);
           throw error;
         }
         // The member may have left during slot catch-up; _closeMember found
         // no pair to dispose then, so dispose it here instead of registering.
         if (this._state !== 'active' || controller.signal.aborted) {
           pair.dispose();
-          pairSignaling.close?.();
+          closePairSignaling(pairSignaling);
           return;
         }
         this.pairs.set(remoteMemberId, pair);
@@ -834,7 +848,7 @@ export class P2PRoom extends EventTarget {
         if (this._controllers.get(remoteMemberId) === controller) {
           this._closeMember(remoteMemberId, { emitLeft: false });
         } else {
-          pairSignaling.close?.();
+          closePairSignaling(pairSignaling);
         }
       });
   }
@@ -965,7 +979,7 @@ export class P2PRoom extends EventTarget {
     this._controllers.delete(memberId);
     this.pairs.get(memberId)?.dispose();
     this.pairs.delete(memberId);
-    this._pairSignalings.get(memberId)?.close?.();
+    closePairSignaling(this._pairSignalings.get(memberId));
     this._pairSignalings.delete(memberId);
     this._closeDataChannel(memberId);
     const stream = this.remoteStreams.get(memberId) ?? null;
