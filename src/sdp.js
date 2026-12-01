@@ -51,7 +51,7 @@ export function markSdpApplied(pc, type, sdp) {
  * @param {string} expectedType - 'offer' or 'answer'
  * @returns {boolean}
  */
-export function isValidSignalingState(pc, expectedType) {
+function isValidSignalingState(pc, expectedType) {
   if (!pc) return false;
 
   if (expectedType === 'offer') {
