@@ -743,6 +743,7 @@ export class P2PRoom extends EventTarget {
       dataChannelOpenTimeoutMs: this.dataChannelOpenTimeoutMs,
       signal: controller.signal,
       onRemoteStream: ({ stream, track, event }) => {
+        if (controller.signal.aborted) return;
         this.remoteStreams.set(remoteMemberId, stream);
         this._emitMemberStream({
           memberId: remoteMemberId,
@@ -752,6 +753,7 @@ export class P2PRoom extends EventTarget {
         });
       },
       onRemoteTrack: ({ stream, track, event }) => {
+        if (controller.signal.aborted) return;
         this._emitMemberTrack({
           memberId: remoteMemberId,
           stream,
@@ -760,6 +762,7 @@ export class P2PRoom extends EventTarget {
         });
       },
       onDataChannel: ({ channel }) => {
+        if (controller.signal.aborted) return;
         this._bindDataChannel(remoteMemberId, channel);
       },
     })
@@ -826,7 +829,13 @@ export class P2PRoom extends EventTarget {
             error,
           });
         }
-        this._closeMember(remoteMemberId, { emitLeft: false });
+        // A superseded attempt (member removed and re-added mid-connect) must
+        // not tear down the replacement that now owns this memberId.
+        if (this._controllers.get(remoteMemberId) === controller) {
+          this._closeMember(remoteMemberId, { emitLeft: false });
+        } else {
+          pairSignaling.close?.();
+        }
       });
   }
 

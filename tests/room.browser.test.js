@@ -731,6 +731,56 @@ describe('P2PRoom', () => {
     await room.dispose();
   });
 
+  it('does not let an aborted connect attempt tear down its replacement', async () => {
+    const attempts = [];
+    sessionMocks.startP2PSession.mockImplementation((options) => {
+      const deferred = createDeferred();
+      options.signal.addEventListener('abort', () =>
+        deferred.reject(new DOMException('aborted', 'AbortError')),
+      );
+      vi.spyOn(options.signaling, 'close');
+      attempts.push({ options, deferred });
+      return deferred.promise;
+    });
+    const signaling = createTestRoomSignaling();
+    const errors = [];
+    const room = await watchP2PRoom({ signaling, peerId: 'a' });
+    room.on('error', (detail) => errors.push(detail));
+
+    try {
+      signaling.emitPeers(['a', 'b']);
+      await room.join();
+      expect(attempts).toHaveLength(1);
+
+      // Remove and immediately re-add 'b' while the first attempt negotiates.
+      signaling.emitPeers(['a']);
+      signaling.emitPeers(['a', 'b']);
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0].options.signal.aborted).toBe(true);
+
+      // The aborted attempt's rejection and late callbacks settle.
+      attempts[0].options.onRemoteStream({ stream: createFakeStream() });
+      await flushAsyncWork();
+      await flushAsyncWork();
+
+      expect(attempts[0].options.signaling.close).toHaveBeenCalled();
+      expect(attempts[1].options.signaling.close).not.toHaveBeenCalled();
+      expect(attempts[1].options.signal.aborted).toBe(false);
+      expect(room.remoteStreams.has('b')).toBe(false);
+
+      const session = { ...createResolvedSession(), peerConnection: {} };
+      attempts[1].deferred.resolve(session);
+      await flushAsyncWork();
+      await flushAsyncWork();
+
+      expect(room.pairs.get('b')).toBe(session);
+      expect(session.dispose).not.toHaveBeenCalled();
+      expect(errors).toEqual([]);
+    } finally {
+      await room.dispose();
+    }
+  });
+
   it('emits membersChanged on a data-only change with unchanged membership', async () => {
     const signaling = createTestRoomSignaling();
     const membersChanged = [];
