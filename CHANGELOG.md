@@ -1,5 +1,11 @@
 # @kidlib/p2p
 
+## 0.5.7
+
+### Patch Changes
+
+- 5dfb88f: Fix a room race where removing and immediately re-adding a member while its connection was still negotiating let the aborted attempt tear down the replacement attempt. A superseded attempt now only cleans up its own pair signaling and ignores late stream, track, and data channel callbacks.
+
 ## 0.5.6
 
 ### Patch Changes
