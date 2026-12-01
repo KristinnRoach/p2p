@@ -7,8 +7,7 @@
 // - No I/O. No Firebase or network deps. Consumers inject signaling via
 //   the IceTransport / RtcSignalingSource contracts (see signaling.js).
 // - Only high-level entry points are exposed here. Internals (sdp/ice/
-//   tracks/rtt/config helpers) remain importable from their own modules
-//   for in-lib tests and future evolution.
+//   tracks/config helpers) are not part of the public API.
 // - Logging defaults to no-op; wire via setLogger() if desired.
 
 export { setLogger } from './logger.js';
