@@ -36,7 +36,8 @@ export default function Room() {
         class='lobby-form'
         onSubmit={(event) => {
           event.preventDefault();
-          void joinRoom();
+          // join failures are shown via p2p.errorKind()
+          joinRoom().catch(() => {});
         }}
       >
         <input
