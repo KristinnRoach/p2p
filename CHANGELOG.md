@@ -1,5 +1,17 @@
 # @kidlib/p2p
 
+## 0.6.0
+
+### Minor Changes
+
+- 94f75cf: Remove the deprecated `peer*` room aliases. Use `memberJoined`, `memberLeft`, `memberStream`, `memberStreamRemoved` and `memberTrack` (and their `onMember*` options) instead of `peerJoined`, `peerLeft`, `peerStream`, `peerStreamRemoved` and `peerTrack` (and `onPeer*`). Use the `memberCapacity` option and property instead of `maxPeers`. The `full` event detail no longer includes `peerIds` or `maxPeers`; use `members` and `memberCapacity`. The `PeerStreamDetail`, `PeerLeftDetail` and `PeerStreamRemovedDetail` types are removed.
+- bf8efc3: Remove the `@kidlib/p2p/components` web components and the `@kidlib/p2p/components/solid` wrappers. Use `P2PRoom` from `@kidlib/p2p` or `useP2PRoom` from `@kidlib/p2p/solid` instead.
+- 1e69c4a: Remove the per-module subpath exports (`./config`, `./ice`, `./logger`, `./peer`, `./remote-stream`, `./room`, `./rtt`, `./sdp`, `./session`, `./signaling`, `./tracks`). Import the public API from `@kidlib/p2p` and the Solid adapter from `@kidlib/p2p/solid`. The low-level helpers (`./ice`, `./sdp`, `./tracks`, `./config`), the internal `log` function from `./logger`, and the unused `getRTT`/`checkAndWarnRTT` helpers are no longer public.
+
+### Patch Changes
+
+- 49cbd25: Room signaling now calls a pair source's optional `close()` when it closes that pair. Pair signaling built with `createRelayPeerSignaling` previously kept its message subscription after the room closed a pair, leaking one listener per connection attempt. `createPairSignaling()` on its own is unchanged.
+
 ## 0.5.7
 
 ### Patch Changes
