@@ -467,7 +467,7 @@ describe('createRoomSignaling', () => {
     })).toThrow(/after close/);
   });
 
-  it('closes the pair source so relay pair signaling drops its message subscription', () => {
+  it('closes room pair sources so relay pair signaling drops its message subscription', () => {
     const messageListeners = new Set();
     const source = createRoomSource({
       createPeerSignaling: vi.fn(({ remotePeerId }) =>
@@ -486,10 +486,17 @@ describe('createRoomSignaling', () => {
       localPeerId: 'peer-a',
       remotePeerId: 'peer-b',
     });
-    expect(messageListeners.size).toBe(1);
+    signaling.createPeerSignaling({
+      localPeerId: 'peer-a',
+      remotePeerId: 'peer-c',
+    });
+    expect(messageListeners.size).toBe(2);
 
     pair.close();
+    pair.close();
+    expect(messageListeners.size).toBe(1);
 
+    signaling.close();
     expect(messageListeners.size).toBe(0);
   });
 

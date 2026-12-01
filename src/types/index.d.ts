@@ -23,13 +23,11 @@ export interface RtcSignalingSource extends IceTransport {
   onIceRestartRequest?(
     callback: (request: { requestId: string }) => void,
   ): void | (() => void);
-  /** Called once when the wrapping pair signaling closes. */
-  close?(): void | Promise<void>;
 }
 
 /** Normalized pair signaling returned by {@link createPairSignaling} — close always provided. */
 export interface RtcPairSignaling extends RtcSignalingSource {
-  close(): void | Promise<void>;
+  close(): void;
 }
 
 export type PeerState =
@@ -268,7 +266,12 @@ export interface P2PRoomSignaling {
     callback: (peers: P2PRoomPresenceSnapshot) => void,
   ): void | (() => void);
   /** Must return synchronously — the room calls this inline during peer connection setup. */
-  createPeerSignaling(options: P2PRoomPeerSignalingOptions): RtcSignalingSource;
+  createPeerSignaling(
+    options: P2PRoomPeerSignalingOptions,
+  ): RtcSignalingSource & {
+    /** Called once when the room closes this pair's signaling. */
+    close?(): void | Promise<void>;
+  };
   /**
    * Optional permanent adapter teardown. Release provider-owned listeners,
    * sockets, timers, or scoped backend records; do not assume whole-room
@@ -615,7 +618,9 @@ export function validateRoomSignaling(source: unknown): void;
 export function createRoomSignaling(
   source: P2PRoomSignaling,
 ): P2PRoomSignaling & {
-  createPeerSignaling(options: P2PRoomPeerSignalingOptions): RtcPairSignaling;
+  createPeerSignaling(
+    options: P2PRoomPeerSignalingOptions,
+  ): Omit<RtcPairSignaling, 'close'> & { close(): void | Promise<void> };
   close(): void | Promise<void>;
 };
 
