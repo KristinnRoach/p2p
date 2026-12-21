@@ -435,6 +435,10 @@ export interface P2PRoomOptions {
   iceServersRefreshMarginMs?: number;
   startTimeoutMs?: number;
   connectedTimeoutMs?: number;
+  /**
+   * Aborting disposes the room, even after it has joined. To cancel only the
+   * join (e.g. a timeout), make sure nothing can abort the signal afterwards.
+   */
   signal?: AbortSignal | null;
   onMemberStream?: (detail: MemberStreamDetail, event: CustomEvent) => void;
   onMemberTrack?: (detail: MemberStreamDetail, event: CustomEvent) => void;

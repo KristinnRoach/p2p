@@ -25,6 +25,11 @@ export type SolidP2PRoomErrorKind =
 export interface SolidP2PRoom {
   readonly room: Accessor<P2PRoom | undefined>;
   readonly ready: Accessor<Promise<P2PRoom | undefined>>;
+  /**
+   * Only `dispose()` returns this to `'idle'`. After a failed join, or when the
+   * room closes itself (`signal` abort, `autoDisposeWhenAlone`), it stays
+   * `'error'`, `'full'`, or `'closed'` until you call `dispose()` or join again.
+   */
   readonly state: Accessor<SolidP2PRoomState>;
   readonly error: Accessor<unknown>;
   readonly errorKind: Accessor<SolidP2PRoomErrorKind | undefined>;
